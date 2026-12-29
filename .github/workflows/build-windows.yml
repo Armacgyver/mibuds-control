@@ -3,7 +3,11 @@ name: Build Windows Executable
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-windows:
@@ -34,3 +38,23 @@ jobs:
         with:
           name: mibuds-control-windows-x64
           path: target/release/mibuds-control.exe
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          SHA=$(sha256sum target/release/mibuds-control.exe | awk '{print $1}')
+          cat <<'EOF' > release-notes.md
+          Compilación lista para Windows 10/11 (x64) de **MiBuds Control** para **Redmi Buds 6 Pro**.
+
+          - Interfaz minimalista estilo Xiaomi Earbuds + icono dinámico en la bandeja del sistema
+          - Rotación global de modos: **Cancelación (ANC) → Transparencia → Desactivado** (`Ctrl+Alt+N`)
+          - Modo simulación (`--demo`) y modo diagnóstico (`--probe`)
+          EOF
+          printf '\n- SHA256: `%s`\n' "${SHA}" >> release-notes.md
+          gh release create "${TAG_NAME}" target/release/mibuds-control.exe \
+            --title "MiBuds Control ${TAG_NAME} (Windows x64)" \
+            --notes-file release-notes.md
