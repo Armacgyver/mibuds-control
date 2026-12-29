@@ -167,7 +167,7 @@ pub mod platform {
 /// Muestra una notificación toast nativa en Windows (no-op en otros SO).
 #[cfg(target_os = "windows")]
 pub fn notify_mode_change(mode: NoiseMode) {
-    let _ = winrt_notification::Toast::new(winrt_notification::Toast::POWERSHELL_APP_ID)
+    let _ = tauri_winrt_notification::Toast::new(tauri_winrt_notification::Toast::POWERSHELL_APP_ID)
         .title("Redmi Buds 6 Pro")
         .text1(&format!("Modo: {}", mode.label_es()))
         .show();

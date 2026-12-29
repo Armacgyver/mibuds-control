@@ -51,7 +51,7 @@ futures = "0.3"
 tray-icon = "0.19"
 muda = "0.15"
 global-hotkey = "0.6"
-winrt-notification = "0.5"
+tauri-winrt-notification = "0.8"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",
