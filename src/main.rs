@@ -87,6 +87,9 @@ fn main() -> anyhow::Result<()> {
 
     // Hilo de fondo para Bluetooth y recepción de notificaciones
     let ctrl_bg = controller.clone();
+    let state_bg = state.clone();
+    let cmd_tx_ev = cmd_tx.clone();
+    let cmd_tx_poll = cmd_tx.clone();
     let demo_mode = cli.demo;
     rt.spawn(async move {
         let mut transport = build_transport(demo_mode);
@@ -95,7 +98,27 @@ fn main() -> anyhow::Result<()> {
         let ctrl_ev = ctrl_bg.clone();
         tokio::spawn(async move {
             while let Ok(ev) = events.recv().await {
-                ctrl_ev.apply_incoming_event(ev);
+                if ctrl_ev.apply_incoming_event(ev) {
+                    let tx_refresh = cmd_tx_ev.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                        let _ = tx_refresh.send(AppCommand::RefreshNoise);
+                    });
+                }
+            }
+        });
+
+        // Refresco ligero cada 10s solo mientras esté conectado, como respaldo si el firmware
+        // no envía notificación espontánea al guardar/sacar un auricular del estuche.
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(10));
+            ticker.tick().await; // omitir disparo inmediato (Connect ya consulta todo)
+            loop {
+                ticker.tick().await;
+                let connected = state_bg.lock().unwrap().connected;
+                if connected {
+                    let _ = cmd_tx_poll.send(AppCommand::RefreshInfo);
+                }
             }
         });
 

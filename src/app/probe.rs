@@ -6,7 +6,7 @@ use crate::protocol::commands::{
 };
 
 pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
-    println!("=== MiBuds Control v0.2.1 · Modo Diagnóstico (--probe) ===");
+    println!("=== MiBuds Control v0.2.2 · Modo Diagnóstico (--probe) ===");
     println!("Perfil objetivo : Redmi Buds 6 Pro");
     println!(
         "Trama GET_INFO  : {}",
@@ -30,7 +30,7 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
     );
 
     if demo {
-        use crate::protocol::commands::parse_tlv_info;
+        use crate::protocol::commands::{parse_config_snapshot, parse_device_info_tlv, opcode};
         use crate::transport::mock::MockTransport;
         use crate::transport::{EarbudTransport, TransportEvent};
 
@@ -39,10 +39,26 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
         let mut rx = t.subscribe();
         let name = t.connect().await?;
         println!("Conectado a: {name}");
+        let _ = t.send_frame(&build_get_device_info(0x10)).await;
+        let _ = t.send_frame(&build_get_noise_state(0x11)).await;
 
         while let Ok(ev) = rx.try_recv() {
             if let TransportEvent::FrameReceived(f) = ev {
-                println!("  RX {}: {:?}", f.to_hex(), parse_tlv_info(&f.payload));
+                if f.opcode == opcode::GET_CONFIG || f.opcode == opcode::NOTIFY_CONFIG {
+                    println!(
+                        "  RX op=0x{:02X} {} -> {:?}",
+                        f.opcode,
+                        f.to_hex(),
+                        parse_config_snapshot(&f.payload)
+                    );
+                } else {
+                    println!(
+                        "  RX op=0x{:02X} {} -> {:?}",
+                        f.opcode,
+                        f.to_hex(),
+                        parse_device_info_tlv(f.opcode, &f.payload)
+                    );
+                }
             }
         }
         return Ok(());
@@ -51,7 +67,9 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
         use std::time::Duration;
-        use crate::protocol::commands::{opcode, parse_noise_config, parse_tlv_info};
+        use crate::protocol::commands::{
+            build_get_wear_state, opcode, parse_config_snapshot, parse_device_info_tlv,
+        };
         use crate::protocol::profile::{
             DeviceProfile, RFCOMM_SERVICE_UUID, STANDARD_SPP_UUID, XIAOAI_SPP_UUID,
         };
@@ -94,20 +112,30 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
             Ok(name) => {
                 println!("    Conectado y autenticado con: {name}");
                 let _ = transport.send_frame(&build_get_device_info(0x10)).await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
                 let _ = transport.send_frame(&build_get_noise_state(0x11)).await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let _ = transport.send_frame(&build_get_wear_state(0x12)).await;
 
-                let sleep = tokio::time::sleep(Duration::from_secs(2));
+                let sleep = tokio::time::sleep(Duration::from_secs(3));
                 tokio::pin!(sleep);
                 loop {
                     tokio::select! {
                         _ = &mut sleep => break,
                         ev = rx.recv() => {
                             if let Ok(TransportEvent::FrameReceived(f)) = ev {
-                                print!("    RX op=0x{:02X} {}", f.opcode, f.to_hex());
+                                print!(
+                                    "    RX type=0x{:02X} op=0x{:02X} st={:?} seq=0x{:02X} {}",
+                                    f.frame_type.to_byte(),
+                                    f.opcode,
+                                    f.status,
+                                    f.seq,
+                                    f.to_hex()
+                                );
                                 if f.opcode == opcode::GET_DEVICE_INFO || f.opcode == opcode::REPORT_STATUS {
-                                    print!(" -> {:?}", parse_tlv_info(&f.payload));
+                                    print!(" -> {:?}", parse_device_info_tlv(f.opcode, &f.payload));
                                 } else if f.opcode == opcode::GET_CONFIG || f.opcode == opcode::NOTIFY_CONFIG {
-                                    print!(" -> {:?}", parse_noise_config(&f.payload));
+                                    print!(" -> {:?}", parse_config_snapshot(&f.payload));
                                 }
                                 println!();
                             }

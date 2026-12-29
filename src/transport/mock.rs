@@ -41,10 +41,17 @@ pub struct MockTransport {
 
 impl MockTransport {
     pub fn new() -> Self {
+        Self::with_mode(NoiseMode::Anc)
+    }
+
+    pub fn with_mode(noise_mode: NoiseMode) -> Self {
         let (tx, _) = broadcast::channel(64);
         Self {
             connected: Arc::new(AtomicBool::new(false)),
-            state: Arc::new(Mutex::new(MockDeviceState::default())),
+            state: Arc::new(Mutex::new(MockDeviceState {
+                noise_mode,
+                ..MockDeviceState::default()
+            })),
             tx,
         }
     }
@@ -68,7 +75,7 @@ impl EarbudTransport for MockTransport {
         let _ = self.tx.send(TransportEvent::Connected {
             device_name: name.clone(),
         });
-        // Emitir lectura inicial de batería y modo
+        // Emitir lectura inicial de batería (con attr 0x04=0x01 engañoso para probar regresión)
         let st = self.state.lock().await.clone();
         let battery_frame = Frame::response(
             opcode::GET_DEVICE_INFO,
@@ -81,8 +88,8 @@ impl EarbudTransport for MockTransport {
                 st.right_bat,
                 st.case_bat,
                 0x02,
-                attr::ANC_MODE,
-                st.noise_mode.to_byte(),
+                0x04,
+                0x01,
             ],
         );
         let _ = self.tx.send(TransportEvent::FrameReceived(battery_frame));
@@ -116,10 +123,25 @@ impl EarbudTransport for MockTransport {
                         st.right_bat,
                         st.case_bat,
                         0x02,
-                        attr::ANC_MODE,
-                        st.noise_mode.to_byte(),
+                        0x04,
+                        0x01,
                     ],
                 );
+                let _ = self.tx.send(TransportEvent::FrameReceived(resp));
+            }
+            opcode::GET_CONFIG => {
+                let cfg_id = if frame.payload.len() >= 2 {
+                    u16::from_be_bytes([frame.payload[0], frame.payload[1]])
+                } else {
+                    0
+                };
+                let payload = match cfg_id {
+                    0x000B => vec![0x04, 0x00, 0x0B, st.noise_mode.to_byte(), 0x00],
+                    0x000C => vec![0x03, 0x00, 0x0C, 0x0C], // ambos en el oído
+                    0x0025 => vec![0x03, 0x00, 0x25, 0x00],
+                    _ => vec![],
+                };
+                let resp = Frame::response(opcode::GET_CONFIG, 0x00, frame.seq, payload);
                 let _ = self.tx.send(TransportEvent::FrameReceived(resp));
             }
             opcode::SET_DEVICE_INFO => {
@@ -129,9 +151,9 @@ impl EarbudTransport for MockTransport {
                         let ack = Frame::response(opcode::SET_DEVICE_INFO, 0x00, frame.seq, vec![]);
                         let _ = self.tx.send(TransportEvent::FrameReceived(ack));
                         let notify = Frame::notify(
-                            opcode::REPORT_STATUS,
+                            opcode::NOTIFY_CONFIG,
                             frame.seq,
-                            vec![0x02, attr::ANC_MODE, mode.to_byte()],
+                            vec![0x04, 0x00, 0x0B, mode.to_byte(), 0x00],
                         );
                         let _ = self.tx.send(TransportEvent::FrameReceived(notify));
                     }

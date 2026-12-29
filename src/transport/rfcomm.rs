@@ -566,18 +566,49 @@ mod imp {
             let _ = self.tx.send(TransportEvent::Connected {
                 device_name: device_name.clone(),
             });
-            for frame in leftover_frames {
-                let _ = self.tx.send(TransportEvent::FrameReceived(frame));
-            }
+            use crate::protocol::commands::build_notification_ack;
 
             let tx_clone = self.tx.clone();
             let connected_clone = self.connected.clone();
+            let sock_handle = self.socket_handle.clone();
             let sock_raw = sock.0;
+
+            let maybe_ack = |frame: &Frame| {
+                if let Some(ack) = build_notification_ack(frame) {
+                    if let Ok(bytes) = ack.encode() {
+                        if let Ok(guard) = sock_handle.lock() {
+                            if let Some(raw) = *guard {
+                                let _ = send_all(SOCKET(raw), &bytes);
+                            }
+                        }
+                    }
+                }
+            };
+
+            for frame in leftover_frames {
+                maybe_ack(&frame);
+                let _ = self.tx.send(TransportEvent::FrameReceived(frame));
+            }
+
+            let sock_handle_thread = self.socket_handle.clone();
             std::thread::spawn(move || {
+                let send_ack = |frame: &Frame| {
+                    if let Some(ack) = build_notification_ack(frame) {
+                        if let Ok(bytes) = ack.encode() {
+                            if let Ok(guard) = sock_handle_thread.lock() {
+                                if let Some(raw) = *guard {
+                                    let _ = send_all(SOCKET(raw), &bytes);
+                                }
+                            }
+                        }
+                    }
+                };
+
                 let s = SOCKET(sock_raw);
                 let mut decoder = StreamDecoder::new();
                 if !leftover_bytes.is_empty() {
                     for frame in decoder.push(&leftover_bytes) {
+                        send_ack(&frame);
                         let _ = tx_clone.send(TransportEvent::FrameReceived(frame));
                     }
                 }
@@ -586,6 +617,7 @@ mod imp {
                     let n = unsafe { recv(s, &mut buf, SEND_RECV_FLAGS(0)) };
                     if n > 0 {
                         for frame in decoder.push(&buf[..n as usize]) {
+                            send_ack(&frame);
                             let _ = tx_clone.send(TransportEvent::FrameReceived(frame));
                         }
                     } else if n < 0 {
@@ -627,11 +659,8 @@ mod imp {
                 return Err(TransportError::NotConnected);
             }
             let bytes = frame.encode()?;
-            let raw = self
-                .socket_handle
-                .lock()
-                .unwrap()
-                .ok_or(TransportError::NotConnected)?;
+            let guard = self.socket_handle.lock().unwrap();
+            let raw = (*guard).ok_or(TransportError::NotConnected)?;
             send_all(SOCKET(raw), &bytes)
         }
 

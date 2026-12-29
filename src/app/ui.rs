@@ -15,7 +15,7 @@ use crate::app::state::{AppCommand, SharedState};
 use crate::app::tray::platform::SystemTray;
 use crate::app::tray::{notify_mode_change, TrayAction};
 use crate::protocol::commands::{
-    AncLevel, BatteryReading, EqPreset, NoiseMode, TransparencyLevel,
+    AncLevel, BatteryReading, BatteryStatus, EqPreset, NoiseMode, TransparencyLevel,
 };
 
 // Paleta inspirada en Xiaomi Earbuds (limpia, suave, alto contraste)
@@ -30,7 +30,7 @@ pub struct MiBudsApp {
     tray: Option<SystemTray>,
     hotkeys: Option<HotkeyManager>,
     show_settings: bool,
-    last_tray_signature: (NoiseMode, bool),
+    last_tray_signature: (NoiseMode, bool, bool, BatteryStatus),
 }
 
 impl MiBudsApp {
@@ -42,12 +42,12 @@ impl MiBudsApp {
     ) -> Self {
         Self::apply_minimal_style(&cc.egui_ctx);
 
-        let (initial_mode, initial_connected) = {
+        let (initial_mode, initial_known, initial_connected, initial_battery) = {
             let st = state.lock().unwrap();
-            (st.noise_mode, st.connected)
+            (st.noise_mode, st.noise_mode_known, st.connected, st.battery)
         };
 
-        let tray = SystemTray::new(initial_mode, initial_connected).ok();
+        let tray = SystemTray::new(initial_mode, initial_connected && initial_known).ok();
         let hotkeys = HotkeyManager::new(&config.hotkeys).ok();
 
         Self {
@@ -57,7 +57,12 @@ impl MiBudsApp {
             tray,
             hotkeys,
             show_settings: false,
-            last_tray_signature: (initial_mode, initial_connected),
+            last_tray_signature: (
+                initial_mode,
+                initial_known,
+                initial_connected,
+                initial_battery,
+            ),
         }
     }
 
@@ -90,7 +95,12 @@ impl MiBudsApp {
                 let notify_mode = match action {
                     HotkeyAction::RotateMode => {
                         self.send(AppCommand::RotateNoiseMode);
-                        Some(self.state.lock().unwrap().noise_mode.next_in_rotation())
+                        let st = self.state.lock().unwrap();
+                        Some(if st.noise_mode_known {
+                            st.noise_mode.next_in_rotation()
+                        } else {
+                            NoiseMode::Anc
+                        })
                     }
                     HotkeyAction::SetAnc => {
                         self.send(AppCommand::SetNoiseMode(NoiseMode::Anc));
@@ -133,22 +143,33 @@ impl MiBudsApp {
             }
 
             let st = self.state.lock().unwrap();
-            let sig = (st.noise_mode, st.connected);
+            let sig = (st.noise_mode, st.noise_mode_known, st.connected, st.battery);
             if sig != self.last_tray_signature {
+                let mode_label = if st.noise_mode_known {
+                    st.noise_mode.label_es()
+                } else {
+                    "Sincronizando"
+                };
                 let tooltip = format!(
                     "{} · {} (I: {} D: {})",
                     st.device_name,
-                    st.noise_mode.label_es(),
+                    mode_label,
                     st.battery.left.display(),
                     st.battery.right.display()
                 );
-                tray.update_status(st.noise_mode, st.connected, &tooltip);
+                let icon_connected = st.connected && st.noise_mode_known;
+                tray.update_status(st.noise_mode, icon_connected, &tooltip);
                 self.last_tray_signature = sig;
             }
         }
     }
 
-    fn render_battery_pill(ui: &mut egui::Ui, label: &str, reading: BatteryReading) {
+    fn render_battery_pill(
+        ui: &mut egui::Ui,
+        label: &str,
+        reading: BatteryReading,
+        sublabel: Option<&str>,
+    ) {
         let frame = EguiFrame::default()
             .fill(Color32::from_rgb(34, 39, 49))
             .rounding(Rounding::same(12.0))
@@ -191,6 +212,18 @@ impl MiBudsApp {
                     filled.set_width(rect.width() * frac);
                     ui.painter()
                         .rect_filled(filled, Rounding::same(2.0), bar_color);
+                }
+                if let Some(sub) = sublabel {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(sub)
+                            .size(9.5)
+                            .color(if reading.charging {
+                                COLOR_TRANSP
+                            } else {
+                                Color32::from_rgb(148, 163, 184)
+                            }),
+                    );
                 }
             });
         });
@@ -275,10 +308,25 @@ impl eframe::App for MiBudsApp {
                 ui.add_space(12.0);
 
                 // ── Batería (Izq · Der · Estuche) ───────────────────────────
+                let left_sub = if snapshot.battery.left.charging {
+                    Some("Cargando")
+                } else {
+                    snapshot.wear_state.map(|w| if w.left_in_ear { "En oído" } else { "Fuera" })
+                };
+                let right_sub = if snapshot.battery.right.charging {
+                    Some("Cargando")
+                } else {
+                    snapshot.wear_state.map(|w| if w.right_in_ear { "En oído" } else { "Fuera" })
+                };
+                let case_sub = if snapshot.battery.case.charging {
+                    Some("Cargando")
+                } else {
+                    None
+                };
                 ui.columns(3, |cols| {
-                    Self::render_battery_pill(&mut cols[0], "Izq.", snapshot.battery.left);
-                    Self::render_battery_pill(&mut cols[1], "Der.", snapshot.battery.right);
-                    Self::render_battery_pill(&mut cols[2], "Estuche", snapshot.battery.case);
+                    Self::render_battery_pill(&mut cols[0], "Izq.", snapshot.battery.left, left_sub);
+                    Self::render_battery_pill(&mut cols[1], "Der.", snapshot.battery.right, right_sub);
+                    Self::render_battery_pill(&mut cols[2], "Estuche", snapshot.battery.case, case_sub);
                 });
 
                 ui.add_space(14.0);
@@ -303,11 +351,16 @@ impl eframe::App for MiBudsApp {
 
                     ui.add_space(10.0);
 
+                    let active_mode = if snapshot.noise_mode_known {
+                        Some(snapshot.noise_mode)
+                    } else {
+                        None
+                    };
                     ui.columns(3, |cols| {
                         if Self::mode_button(
                             &mut cols[0],
                             "ANC",
-                            snapshot.noise_mode == NoiseMode::Anc,
+                            active_mode == Some(NoiseMode::Anc),
                             COLOR_ANC,
                         ) {
                             self.send(AppCommand::SetNoiseMode(NoiseMode::Anc));
@@ -315,7 +368,7 @@ impl eframe::App for MiBudsApp {
                         if Self::mode_button(
                             &mut cols[1],
                             "Off",
-                            snapshot.noise_mode == NoiseMode::Off,
+                            active_mode == Some(NoiseMode::Off),
                             COLOR_OFF,
                         ) {
                             self.send(AppCommand::SetNoiseMode(NoiseMode::Off));
@@ -323,7 +376,7 @@ impl eframe::App for MiBudsApp {
                         if Self::mode_button(
                             &mut cols[2],
                             "Transp.",
-                            snapshot.noise_mode == NoiseMode::Transparency,
+                            active_mode == Some(NoiseMode::Transparency),
                             COLOR_TRANSP,
                         ) {
                             self.send(AppCommand::SetNoiseMode(NoiseMode::Transparency));
@@ -346,8 +399,8 @@ impl eframe::App for MiBudsApp {
                     }
 
                     // Sub-opciones contextuales (igual que en Xiaomi Earbuds)
-                    match snapshot.noise_mode {
-                        NoiseMode::Anc => {
+                    match active_mode {
+                        Some(NoiseMode::Anc) => {
                             ui.add_space(10.0);
                             ui.label(
                                 RichText::new("Intensidad de cancelación")
@@ -371,7 +424,7 @@ impl eframe::App for MiBudsApp {
                                 }
                             });
                         }
-                        NoiseMode::Transparency => {
+                        Some(NoiseMode::Transparency) => {
                             ui.add_space(10.0);
                             ui.label(
                                 RichText::new("Modo transparencia")
@@ -396,7 +449,7 @@ impl eframe::App for MiBudsApp {
                                 }
                             });
                         }
-                        NoiseMode::Off => {}
+                        Some(NoiseMode::Off) | None => {}
                     }
                 });
 
