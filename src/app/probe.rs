@@ -6,7 +6,7 @@ use crate::protocol::commands::{
 };
 
 pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
-    println!("=== MiBuds Control v0.2.0 · Modo Diagnóstico (--probe) ===");
+    println!("=== MiBuds Control v0.2.1 · Modo Diagnóstico (--probe) ===");
     println!("Perfil objetivo : Redmi Buds 6 Pro");
     println!(
         "Trama GET_INFO  : {}",
@@ -56,7 +56,7 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
             DeviceProfile, RFCOMM_SERVICE_UUID, STANDARD_SPP_UUID, XIAOAI_SPP_UUID,
         };
         use crate::transport::rfcomm::{
-            list_connected_classic_devices, resolve_rfcomm_channels, RfcommTransport,
+            list_connected_classic_devices, resolve_rfcomm_channels_verbose, RfcommTransport,
         };
         use crate::transport::{EarbudTransport, TransportEvent};
 
@@ -73,18 +73,16 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
                     dev.name, dev.mac_str, matched
                 );
                 if matched {
-                    println!(
-                        "      SDP MIUI   (0xFD2D)     : {:?}",
-                        resolve_rfcomm_channels(dev.mac_u64, RFCOMM_SERVICE_UUID)
-                    );
-                    println!(
-                        "      SDP XiaoAI (0x1101-8584): {:?}",
-                        resolve_rfcomm_channels(dev.mac_u64, XIAOAI_SPP_UUID)
-                    );
-                    println!(
-                        "      SDP SPP    (0x1101)     : {:?}",
-                        resolve_rfcomm_channels(dev.mac_u64, STANDARD_SPP_UUID)
-                    );
+                    for (label, uuid) in [
+                        ("MIUI   (0xFD2D)     ", RFCOMM_SERVICE_UUID),
+                        ("XiaoAI (0x1101-8584)", XIAOAI_SPP_UUID),
+                        ("SPP    (0x1101)     ", STANDARD_SPP_UUID),
+                        ("Alt    (0xDF21FE2C) ", "df21fe2c-2515-4fdb-8886-f12c4d67927c"),
+                        ("L2CAP  (0x0100)     ", "00000100-0000-1000-8000-00805f9b34fb"),
+                    ] {
+                        let (chs, detail) = resolve_rfcomm_channels_verbose(dev.mac_u64, uuid);
+                        println!("      SDP {label}: {chs:?} ({detail})");
+                    }
                 }
             }
         }
@@ -122,6 +120,7 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
                 println!("    No se pudo conectar por RFCOMM: {e}");
             }
         }
+        println!("\n=== Fin del diagnóstico (pulsa Enter si CMD no muestra el prompt) ===");
     }
 
     #[cfg(not(target_os = "windows"))]

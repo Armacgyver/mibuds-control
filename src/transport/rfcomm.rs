@@ -93,8 +93,7 @@ mod imp {
     fn parse_guid(uuid_str: &str) -> Result<GUID, TransportError> {
         let u = Uuid::parse_str(uuid_str)
             .map_err(|e| TransportError::Io(format!("UUID inválido '{uuid_str}': {e}")))?;
-        let (d1, d2, d3, d4) = u.to_fields_le();
-        Ok(GUID::from_values(d1, d2, d3, *d4))
+        Ok(GUID::from_u128(u.as_u128()))
     }
 
     fn format_mac(addr: u64) -> String {
@@ -201,11 +200,18 @@ mod imp {
 
     /// Resuelve los canales RFCOMM (1..=30) expuestos por un dispositivo vía SDP nativo.
     pub fn resolve_rfcomm_channels(mac_u64: u64, uuid_str: &str) -> Vec<u8> {
-        if ensure_wsa_started().is_err() {
-            return Vec::new();
+        resolve_rfcomm_channels_verbose(mac_u64, uuid_str).0
+    }
+
+    /// Igual que `resolve_rfcomm_channels`, pero devuelve `(canales, detalle_diagnostico)`.
+    pub fn resolve_rfcomm_channels_verbose(mac_u64: u64, uuid_str: &str) -> (Vec<u8>, String) {
+        if let Err(e) = ensure_wsa_started() {
+            return (Vec::new(), format!("WSAStartup error: {e}"));
         }
-        let Ok(mut guid) = parse_guid(uuid_str) else {
-            return Vec::new();
+        let guid_res = parse_guid(uuid_str);
+        let mut guid = match guid_res {
+            Ok(g) => g,
+            Err(e) => return (Vec::new(), format!("GUID error: {e}")),
         };
 
         let peer = SOCKADDR_BTH {
@@ -227,7 +233,8 @@ mod imp {
             )
         };
         if rc != 0 {
-            return Vec::new();
+            let err = unsafe { WSAGetLastError().0 };
+            return (Vec::new(), format!("WSAAddressToStringW error WSA {err}"));
         }
 
         let query = WSAQUERYSETW {
@@ -241,14 +248,17 @@ mod imp {
         let mut handle = HANDLE::default();
         if unsafe { WSALookupServiceBeginW(&query, LUP_FLUSHCACHE, &mut handle) } != 0 {
             let err = unsafe { WSAGetLastError().0 };
-            if !matches!(err, WSASERVICE_NOT_FOUND | WSA_E_NO_MORE | WSAENOMORE) {
-                warn!("WSALookupServiceBeginW({uuid_str}) falló: WSA {err}");
+            if matches!(err, WSASERVICE_NOT_FOUND | WSA_E_NO_MORE | WSAENOMORE) {
+                return (Vec::new(), format!("sin registros (WSA {err})"));
             }
-            return Vec::new();
+            warn!("WSALookupServiceBeginW({uuid_str}) falló: WSA {err}");
+            return (Vec::new(), format!("WSALookupServiceBeginW error WSA {err}"));
         }
 
         let mut channels = Vec::new();
+        let mut records = 0usize;
         let mut capacity: usize = 4096;
+        let mut last_err = 0i32;
 
         loop {
             let mut raw_buf = vec![0u64; (capacity + 7) / 8];
@@ -266,9 +276,11 @@ mod imp {
                     capacity = size as usize;
                     continue;
                 }
+                last_err = err;
                 break;
             }
 
+            records += 1;
             let result = unsafe { &*qs_ptr };
             if !result.lpcsaBuffer.is_null() && result.dwNumberOfCsAddrs > 0 {
                 let addrs = unsafe {
@@ -278,17 +290,27 @@ mod imp {
                     )
                 };
                 for addr in addrs {
-                    if !addr.RemoteAddr.lpSockaddr.is_null()
-                        && (addr.RemoteAddr.iSockaddrLength as usize) >= size_of::<SOCKADDR_BTH>()
-                    {
-                        let bth = unsafe {
-                            std::ptr::read_unaligned(
-                                addr.RemoteAddr.lpSockaddr.cast::<SOCKADDR_BTH>(),
-                            )
-                        };
-                        let port = bth.port;
-                        if (1..=30).contains(&port) && !channels.contains(&(port as u8)) {
-                            channels.push(port as u8);
+                    if addr.iProtocol != BTHPROTO_RFCOMM as i32 {
+                        continue;
+                    }
+                    // Los proveedores de Windows pueden exponer el endpoint en RemoteAddr o LocalAddr.
+                    for sa in [&addr.RemoteAddr, &addr.LocalAddr] {
+                        if !sa.lpSockaddr.is_null()
+                            && (sa.iSockaddrLength as usize) >= size_of::<SOCKADDR_BTH>()
+                        {
+                            let bth = unsafe {
+                                std::ptr::read_unaligned(sa.lpSockaddr.cast::<SOCKADDR_BTH>())
+                            };
+                            let port = bth.port;
+                            let family = bth.addressFamily;
+                            let bt_addr = bth.btAddr;
+                            if family == AF_BTH as u16
+                                && (bt_addr == mac_u64 || bt_addr == 0)
+                                && (1..=30).contains(&port)
+                                && !channels.contains(&(port as u8))
+                            {
+                                channels.push(port as u8);
+                            }
                         }
                     }
                 }
@@ -296,7 +318,12 @@ mod imp {
         }
 
         let _ = unsafe { WSALookupServiceEnd(handle) };
-        channels
+        let detail = if channels.is_empty() {
+            format!("registros={records}, WSA={last_err}")
+        } else {
+            format!("registros={records}")
+        };
+        (channels, detail)
     }
 
     fn run_command_auth(sock: SOCKET) -> Result<Vec<Frame>, TransportError> {
@@ -619,7 +646,10 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::{list_connected_classic_devices, resolve_rfcomm_channels, RfcommTransport};
+pub use imp::{
+    list_connected_classic_devices, resolve_rfcomm_channels, resolve_rfcomm_channels_verbose,
+    RfcommTransport,
+};
 
 #[cfg(not(target_os = "windows"))]
 pub fn list_connected_classic_devices() -> Result<Vec<ClassicDevice>, crate::transport::TransportError>
