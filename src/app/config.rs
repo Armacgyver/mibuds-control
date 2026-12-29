@@ -38,6 +38,7 @@ pub struct AppConfig {
     pub start_minimized: bool,
     pub rotate_on_tray_click: bool,
     pub minimize_to_tray: bool,
+    pub shared_multipoint_mode: bool,
     pub last_device_name: Option<String>,
 }
 
@@ -51,6 +52,7 @@ impl Default for AppConfig {
             start_minimized: false,
             rotate_on_tray_click: false,
             minimize_to_tray: false,
+            shared_multipoint_mode: false,
             last_device_name: None,
         }
     }
@@ -182,6 +184,7 @@ mod tests {
         assert!(parsed.low_battery_alerts);
         assert!(!parsed.start_with_windows);
         assert!(!parsed.minimize_to_tray);
+        assert!(!parsed.shared_multipoint_mode);
     }
 
     #[test]
@@ -197,6 +200,7 @@ rotate_mode = "Ctrl+Alt+M"
         assert!(parsed.start_with_windows);
         assert!(parsed.low_battery_alerts);
         assert!(!parsed.minimize_to_tray);
+        assert!(!parsed.shared_multipoint_mode);
         assert_eq!(parsed.hotkeys.rotate_mode, "Ctrl+Alt+M");
     }
 }

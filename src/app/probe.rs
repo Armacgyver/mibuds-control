@@ -7,7 +7,7 @@ use crate::protocol::commands::{
 };
 
 pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
-    println!("=== MiBuds Control v0.3.2 · Modo Diagnóstico (--probe) ===");
+    println!("=== MiBuds Control v0.3.3 · Modo Diagnóstico (--probe) ===");
     println!("Perfil objetivo : Redmi Buds 6 Pro (miwear.headphone.o76gl / M2430E1)");
     println!(
         "Trama GET_INFO  : {}",

@@ -48,6 +48,7 @@ pub struct MiBudsApp {
     config: AppConfig,
     cmd_tx: mpsc::UnboundedSender<AppCommand>,
     low_battery_alerts: Arc<AtomicBool>,
+    shared_multipoint_mode: Arc<AtomicBool>,
     tray: Option<SystemTray>,
     hotkeys: Option<HotkeyManager>,
     app_icon_tex: egui::TextureHandle,
@@ -58,7 +59,7 @@ pub struct MiBudsApp {
     anc_slider_draft: Option<u8>,
     settings_feedback: Option<(String, bool, Instant)>,
     diag_copied_at: Option<Instant>,
-    last_tray_signature: (NoiseMode, bool, bool, BatteryStatus),
+    last_tray_signature: (NoiseMode, bool, bool, bool, bool, BatteryStatus),
 }
 
 impl MiBudsApp {
@@ -68,6 +69,7 @@ impl MiBudsApp {
         config: AppConfig,
         cmd_tx: mpsc::UnboundedSender<AppCommand>,
         low_battery_alerts: Arc<AtomicBool>,
+        shared_multipoint_mode: Arc<AtomicBool>,
     ) -> Self {
         Self::apply_minimal_style(&cc.egui_ctx);
 
@@ -79,9 +81,23 @@ impl MiBudsApp {
             cc.egui_ctx
                 .load_texture("mibuds-app-icon", icon_image, egui::TextureOptions::LINEAR);
 
-        let (initial_mode, initial_known, initial_connected, initial_battery) = {
+        let (
+            initial_mode,
+            initial_known,
+            initial_connected,
+            initial_busy,
+            initial_released,
+            initial_battery,
+        ) = {
             let st = state.lock().unwrap();
-            (st.noise_mode, st.noise_mode_known, st.connected, st.battery)
+            (
+                st.noise_mode,
+                st.noise_mode_known,
+                st.connected,
+                st.channel_busy,
+                st.channel_released,
+                st.battery,
+            )
         };
 
         let tray = SystemTray::new(initial_mode, initial_connected && initial_known).ok();
@@ -92,6 +108,7 @@ impl MiBudsApp {
             config,
             cmd_tx,
             low_battery_alerts,
+            shared_multipoint_mode,
             tray,
             hotkeys,
             app_icon_tex,
@@ -106,6 +123,8 @@ impl MiBudsApp {
                 initial_mode,
                 initial_known,
                 initial_connected,
+                initial_busy,
+                initial_released,
                 initial_battery,
             ),
         }
@@ -202,6 +221,15 @@ impl MiBudsApp {
     fn save_preferences(&mut self) {
         self.low_battery_alerts
             .store(self.config.low_battery_alerts, Ordering::Relaxed);
+        let prev_shared = self
+            .shared_multipoint_mode
+            .swap(self.config.shared_multipoint_mode, Ordering::Relaxed);
+        if prev_shared && !self.config.shared_multipoint_mode {
+            let released = self.state.lock().unwrap().channel_released;
+            if released {
+                self.send(AppCommand::Connect);
+            }
+        }
         self.hotkeys = HotkeyManager::new(&self.config.hotkeys).ok();
         let save_res = self.config.save();
         let startup_res = apply_start_with_windows(self.config.start_with_windows);
@@ -240,20 +268,28 @@ impl MiBudsApp {
         }
     }
 
+    fn can_send_mode_command(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.connected || st.channel_released || self.config.shared_multipoint_mode
+    }
+
     fn poll_background_events(&mut self, ctx: &egui::Context) {
         if let Some(ref hk) = self.hotkeys {
             if let Some(action) = hk.poll_action() {
-                let is_connected = self.state.lock().unwrap().connected;
-                if is_connected {
+                if self.can_send_mode_command() {
                     let notify_mode = match action {
                         HotkeyAction::RotateMode => {
                             self.send(AppCommand::RotateNoiseMode);
                             let st = self.state.lock().unwrap();
-                            Some(if st.noise_mode_known {
-                                st.noise_mode.next_in_rotation()
+                            let base = if st.noise_mode_known {
+                                Some(st.noise_mode)
                             } else {
-                                NoiseMode::Anc
-                            })
+                                st.last_known_noise_mode
+                            };
+                            Some(
+                                base.map(|m| m.next_in_rotation())
+                                    .unwrap_or(NoiseMode::Anc),
+                            )
                         }
                         HotkeyAction::SetAnc => {
                             self.send(AppCommand::SetNoiseMode(NoiseMode::Anc));
@@ -281,35 +317,37 @@ impl MiBudsApp {
             if let Some(action) = tray.poll_action() {
                 match action {
                     TrayAction::RotateMode => {
-                        if self.state.lock().unwrap().connected {
+                        if self.can_send_mode_command() {
                             self.send(AppCommand::RotateNoiseMode);
                         }
                     }
                     TrayAction::SetAnc => {
-                        if self.state.lock().unwrap().connected {
+                        if self.can_send_mode_command() {
                             self.send(AppCommand::SetNoiseMode(NoiseMode::Anc));
                         }
                     }
                     TrayAction::SetTransparency => {
-                        if self.state.lock().unwrap().connected {
+                        if self.can_send_mode_command() {
                             self.send(AppCommand::SetNoiseMode(NoiseMode::Transparency));
                         }
                     }
                     TrayAction::SetOff => {
-                        if self.state.lock().unwrap().connected {
+                        if self.can_send_mode_command() {
                             self.send(AppCommand::SetNoiseMode(NoiseMode::Off));
                         }
                     }
                     TrayAction::Connect => {
                         self.send(AppCommand::Connect);
                     }
+                    TrayAction::ReleaseChannel => {
+                        self.send(AppCommand::ReleaseChannel { auto: false });
+                    }
                     TrayAction::ShowWindow => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                     TrayAction::TrayLeftClick => {
-                        let connected = self.state.lock().unwrap().connected;
-                        if self.config.rotate_on_tray_click && connected {
+                        if self.config.rotate_on_tray_click && self.can_send_mode_command() {
                             self.send(AppCommand::RotateNoiseMode);
                         } else {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -324,10 +362,23 @@ impl MiBudsApp {
             }
 
             let st = self.state.lock().unwrap();
-            let sig = (st.noise_mode, st.noise_mode_known, st.connected, st.battery);
+            let sig = (
+                st.noise_mode,
+                st.noise_mode_known,
+                st.connected,
+                st.channel_busy,
+                st.channel_released,
+                st.battery,
+            );
             if sig != self.last_tray_signature {
                 let tooltip = if !st.connected {
-                    format!("{} · Desconectado", st.device_name)
+                    if st.channel_busy {
+                        format!("{} · Canal ocupado por teléfono", st.device_name)
+                    } else if st.channel_released {
+                        format!("{} · Canal libre (multipunto)", st.device_name)
+                    } else {
+                        format!("{} · Desconectado", st.device_name)
+                    }
                 } else {
                     let mode_label = if st.noise_mode_known {
                         st.noise_mode.label_es()
@@ -360,21 +411,69 @@ impl MiBudsApp {
             });
     }
 
-    fn render_disconnected_banner(ui: &mut egui::Ui) {
-        EguiFrame::default()
-            .fill(COLOR_WARN_BG)
-            .stroke(Stroke::new(1.0_f32, COLOR_WARN_BORDER))
-            .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::symmetric(12.0, 9.0))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Audífonos desconectados · Se reconectará automáticamente al conectarlos en Windows",
-                    )
-                    .size(12.5)
-                    .color(COLOR_WARN_TEXT),
-                );
-            });
+    fn render_status_banner(ui: &mut egui::Ui, snapshot: &AppState) {
+        if snapshot.channel_busy {
+            EguiFrame::default()
+                .fill(COLOR_WARN_BG)
+                .stroke(Stroke::new(1.0_f32, COLOR_WARN_BORDER))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(Margin::symmetric(12.0, 9.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Canal de control ocupado por otro dispositivo (ej. app Xiaomi Earbuds o sistema del teléfono). El audio multipunto sigue funcionando normal.",
+                        )
+                        .size(12.5)
+                        .strong()
+                        .color(COLOR_WARN_TEXT),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Cierra la app Xiaomi Earbuds en el teléfono (o desconecta 1 s el BT del teléfono) y pulsa Conectar.",
+                        )
+                        .size(11.5)
+                        .color(COLOR_MUTED),
+                    );
+                });
+        } else if snapshot.channel_released {
+            EguiFrame::default()
+                .fill(Color32::from_rgb(24, 34, 52))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(59, 130, 246)))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(Margin::symmetric(12.0, 9.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Canal liberado para el teléfono · Audio multipunto activo")
+                            .size(12.5)
+                            .strong()
+                            .color(Color32::from_rgb(191, 219, 254)),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(
+                            "Pulsa cualquier modo, Ctrl+Alt+N o Conectar para retomar el control.",
+                        )
+                        .size(11.5)
+                        .color(COLOR_MUTED),
+                    );
+                });
+        } else {
+            EguiFrame::default()
+                .fill(COLOR_WARN_BG)
+                .stroke(Stroke::new(1.0_f32, COLOR_WARN_BORDER))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(Margin::symmetric(12.0, 9.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Audífonos desconectados · Se reconectará automáticamente al conectarlos en Windows",
+                        )
+                        .size(12.5)
+                        .color(COLOR_WARN_TEXT),
+                    );
+                });
+        }
     }
 
     fn battery_sublabel(
@@ -626,12 +725,17 @@ impl MiBudsApp {
 
             ui.add_space(10.0);
 
-            ui.add_enabled_ui(snapshot.connected, |ui| {
-                let active_mode = if snapshot.connected && snapshot.noise_mode_known {
-                    Some(snapshot.noise_mode)
-                } else {
-                    None
-                };
+            let can_switch_mode =
+                snapshot.connected || snapshot.channel_released || self.config.shared_multipoint_mode;
+            let active_mode = if snapshot.connected && snapshot.noise_mode_known {
+                Some(snapshot.noise_mode)
+            } else if snapshot.channel_released {
+                snapshot.last_known_noise_mode
+            } else {
+                None
+            };
+
+            ui.add_enabled_ui(can_switch_mode, |ui| {
                 ui.columns(3, |cols| {
                     if Self::mode_button(
                         &mut cols[0],
@@ -674,9 +778,15 @@ impl MiBudsApp {
                 if ui.add(rotate_btn).clicked() {
                     self.send(AppCommand::RotateNoiseMode);
                 }
+            });
 
-                // Contextual: ANC o Transparencia
-                match active_mode {
+            ui.add_enabled_ui(snapshot.connected, |ui| {
+                // Contextual: ANC o Transparencia (solo cuando el canal está activo)
+                match if snapshot.connected && snapshot.noise_mode_known {
+                    Some(snapshot.noise_mode)
+                } else {
+                    None
+                } {
                     Some(NoiseMode::Anc) => {
                         ui.add_space(10.0);
                         let mut adaptive = snapshot.adaptive_anc.unwrap_or(false);
@@ -1186,6 +1296,17 @@ impl MiBudsApp {
                 &mut self.config.minimize_to_tray,
                 "Minimizar a la bandeja al cerrar",
             );
+            ui.checkbox(
+                &mut self.config.shared_multipoint_mode,
+                "Modo compartido multipunto (liberar canal tras 20 s sin uso)",
+            );
+            ui.label(
+                RichText::new(
+                    "Evita bloquear la app Xiaomi Earbuds en el teléfono; se reconecta al pulsar un control o atajo.",
+                )
+                .size(11.5)
+                .color(COLOR_DIM),
+            );
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -1244,6 +1365,21 @@ impl MiBudsApp {
                             .size(12.5),
                     );
                     ui.end_row();
+
+                    if snapshot.channel_busy {
+                        ui.label(RichText::new("Canal:").color(COLOR_MUTED).size(12.5));
+                        ui.label(
+                            RichText::new(
+                                snapshot
+                                    .channel_busy_detail
+                                    .as_deref()
+                                    .unwrap_or("Ocupado por otro dispositivo"),
+                            )
+                            .color(COLOR_WARN_TEXT)
+                            .size(12.5),
+                        );
+                        ui.end_row();
+                    }
                 });
 
             ui.add_space(8.0);
@@ -1275,9 +1411,12 @@ impl MiBudsApp {
             ui.horizontal(|ui| {
                 if ui.button("Copiar diagnóstico").clicked() {
                     let report = format!(
-                        "MiBuds Control v0.3.2\nDispositivo: {} (M2430E1)\nConectado: {}\nEstado: {}\nFirmware: {}\nHardware: {}\nTransporte: {}\nBatería: I={} D={} E={}\nModo: {:?} (known={})\nANC raw: {}\nTX: {}\nRX: {}\n",
+                        "MiBuds Control v0.3.3\nDispositivo: {} (M2430E1)\nConectado: {}\nCanal ocupado: {} ({})\nCanal liberado: {}\nEstado: {}\nFirmware: {}\nHardware: {}\nTransporte: {}\nBatería: I={} D={} E={}\nModo: {:?} (known={})\nANC raw: {}\nTX: {}\nRX: {}\n",
                         snapshot.device_name,
                         snapshot.connected,
+                        snapshot.channel_busy,
+                        snapshot.channel_busy_detail.as_deref().unwrap_or("--"),
+                        snapshot.channel_released,
                         snapshot.status_message,
                         fw,
                         hw,
@@ -1383,6 +1522,8 @@ impl MiBudsApp {
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
                         if ui
                             .button(if self.show_settings { "Listo" } else { "Ajustes" })
                             .clicked()
@@ -1390,6 +1531,15 @@ impl MiBudsApp {
                             self.show_settings = !self.show_settings;
                         }
                         if snapshot.connected {
+                            if ui
+                                .button("Liberar")
+                                .on_hover_text(
+                                    "Libera el canal de control para usarlo en el teléfono sin desconectar el audio",
+                                )
+                                .clicked()
+                            {
+                                self.send(AppCommand::ReleaseChannel { auto: false });
+                            }
                             if ui.button("Act.").on_hover_text("Actualizar todo").clicked() {
                                 self.send(AppCommand::RefreshAll);
                             }
@@ -1403,6 +1553,10 @@ impl MiBudsApp {
                 ui.horizontal_wrapped(|ui| {
                     let dot_color = if snapshot.connected {
                         COLOR_TRANSP
+                    } else if snapshot.channel_released {
+                        Color32::from_rgb(96, 165, 250)
+                    } else if snapshot.channel_busy {
+                        COLOR_WARN_TEXT
                     } else {
                         COLOR_DIM
                     };
@@ -1418,7 +1572,7 @@ impl MiBudsApp {
 
                 if !snapshot.connected {
                     ui.add_space(8.0);
-                    Self::render_disconnected_banner(ui);
+                    Self::render_status_banner(ui, snapshot);
                 }
 
                 ui.add_space(12.0);
@@ -1474,6 +1628,15 @@ impl MiBudsApp {
                             if ui.button("Desconectar").clicked() {
                                 self.send(AppCommand::Disconnect);
                             }
+                            if ui
+                                .button("Liberar canal")
+                                .on_hover_text(
+                                    "Libera el canal de control para el teléfono sin desconectar el audio multipunto",
+                                )
+                                .clicked()
+                            {
+                                self.send(AppCommand::ReleaseChannel { auto: false });
+                            }
                             if ui.button("Actualizar").clicked() {
                                 self.send(AppCommand::RefreshAll);
                             }
@@ -1487,6 +1650,10 @@ impl MiBudsApp {
                 ui.horizontal_wrapped(|ui| {
                     let dot_color = if snapshot.connected {
                         COLOR_TRANSP
+                    } else if snapshot.channel_released {
+                        Color32::from_rgb(96, 165, 250)
+                    } else if snapshot.channel_busy {
+                        COLOR_WARN_TEXT
                     } else {
                         COLOR_DIM
                     };
@@ -1510,7 +1677,7 @@ impl MiBudsApp {
 
                 if !snapshot.connected {
                     ui.add_space(10.0);
-                    Self::render_disconnected_banner(ui);
+                    Self::render_status_banner(ui, snapshot);
                 }
 
                 ui.add_space(14.0);

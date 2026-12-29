@@ -9,6 +9,7 @@ pub enum TrayAction {
     SetTransparency,
     SetOff,
     Connect,
+    ReleaseChannel,
     ShowWindow,
     TrayLeftClick,
     Quit,
@@ -103,6 +104,7 @@ pub mod platform {
         id_transp: String,
         id_off: String,
         id_connect: String,
+        id_release: String,
         id_open: String,
         id_quit: String,
     }
@@ -115,6 +117,7 @@ pub mod platform {
             let item_transp = MenuItem::new("Transparencia", true, None);
             let item_off = MenuItem::new("Desactivado", true, None);
             let item_connect = MenuItem::new("Conectar / Reconectar", true, None);
+            let item_release = MenuItem::new("Liberar canal (para teléfono)", true, None);
             let item_open = MenuItem::new("Abrir panel", true, None);
             let item_quit = MenuItem::new("Salir", true, None);
 
@@ -125,6 +128,7 @@ pub mod platform {
             menu.append(&item_off)?;
             menu.append(&PredefinedMenuItem::separator())?;
             menu.append(&item_connect)?;
+            menu.append(&item_release)?;
             menu.append(&item_open)?;
             menu.append(&item_quit)?;
 
@@ -143,6 +147,7 @@ pub mod platform {
                 id_transp: item_transp.id().0.clone(),
                 id_off: item_off.id().0.clone(),
                 id_connect: item_connect.id().0.clone(),
+                id_release: item_release.id().0.clone(),
                 id_open: item_open.id().0.clone(),
                 id_quit: item_quit.id().0.clone(),
             })
@@ -169,6 +174,8 @@ pub mod platform {
                     return Some(TrayAction::SetOff);
                 } else if id == &self.id_connect {
                     return Some(TrayAction::Connect);
+                } else if id == &self.id_release {
+                    return Some(TrayAction::ReleaseChannel);
                 } else if id == &self.id_open {
                     return Some(TrayAction::ShowWindow);
                 } else if id == &self.id_quit {

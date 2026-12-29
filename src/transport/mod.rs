@@ -28,6 +28,8 @@ pub enum TransportError {
     ServiceNotFound,
     #[error("transporte no conectado")]
     NotConnected,
+    #[error("canal de control ocupado por otro dispositivo (ej. app Xiaomi Earbuds en el teléfono)")]
+    ChannelBusy(String),
     #[error("error de comunicación: {0}")]
     Io(String),
     #[error("error de trama: {0}")]

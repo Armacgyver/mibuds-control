@@ -541,36 +541,67 @@ mod imp {
                 device_name, target.mac_str
             );
 
-            let candidates = [
-                (RFCOMM_SERVICE_UUID, AuthMode::Command),
-                (XIAOAI_SPP_UUID, AuthMode::Raw),
-                (STANDARD_SPP_UUID, AuthMode::Raw),
-            ];
-
             let (sock, used_channel, leftover_frames, leftover_bytes) =
                 tokio::task::spawn_blocking(move || {
                     ensure_wsa_started()?;
-                    let mut last_err = TransportError::ServiceNotFound;
 
-                    for (uuid_str, auth_mode) in candidates {
-                        let mut channels = resolve_rfcomm_channels(mac_u64, uuid_str);
-                        if channels.is_empty() && uuid_str == RFCOMM_SERVICE_UUID {
-                            channels.push(RFCOMM_FALLBACK_CHANNEL);
+                    let mut fd2d_channels = resolve_rfcomm_channels(mac_u64, RFCOMM_SERVICE_UUID);
+                    let has_fd2d_sdp = !fd2d_channels.is_empty();
+                    if fd2d_channels.is_empty() {
+                        fd2d_channels.push(RFCOMM_FALLBACK_CHANNEL);
+                    }
+                    info!(
+                        "SDP {RFCOMM_SERVICE_UUID} -> canales {:?} (sdp={has_fd2d_sdp})",
+                        fd2d_channels
+                    );
+
+                    let mut fd2d_err: Option<TransportError> = None;
+                    for ch in fd2d_channels {
+                        match Self::open_and_auth(mac_u64, ch, AuthMode::Command) {
+                            Ok((sock, lf, lb)) => return Ok((sock, ch, lf, lb)),
+                            Err(e) => {
+                                warn!("Canal MIWEAR {ch} ({RFCOMM_SERVICE_UUID}) falló: {e}");
+                                fd2d_err = Some(e);
+                            }
                         }
-                        info!("SDP {uuid_str} -> canales {:?}", channels);
+                    }
 
-                        for ch in channels {
-                            match Self::open_and_auth(mac_u64, ch, auth_mode) {
+                    // Si el dispositivo anuncia MIWEAR (0xFD2D) y todos sus canales fallaron,
+                    // NO probar SPP genérico (0x1101): en multipunto devuelve datos no-auth (ej. 0x05).
+                    if has_fd2d_sdp {
+                        let detail = fd2d_err
+                            .as_ref()
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "canal MIWEAR rechazado".to_string());
+                        if is_peer_still_connected(mac_u64) {
+                            return Err(TransportError::ChannelBusy(detail));
+                        }
+                        return Err(TransportError::Io(detail));
+                    }
+
+                    // Fallback a XiaoAI SPP solo si 0xFD2D no apareció en SDP y XiaoAI sí existe.
+                    let xiaoai_channels = resolve_rfcomm_channels(mac_u64, XIAOAI_SPP_UUID);
+                    if !xiaoai_channels.is_empty() {
+                        info!("SDP {XIAOAI_SPP_UUID} -> canales {:?}", xiaoai_channels);
+                        for ch in xiaoai_channels {
+                            match Self::open_and_auth(mac_u64, ch, AuthMode::Raw) {
                                 Ok((sock, lf, lb)) => return Ok((sock, ch, lf, lb)),
                                 Err(e) => {
-                                    warn!("Canal {ch} ({uuid_str}) falló: {e}");
-                                    last_err = e;
+                                    warn!("Canal XiaoAI {ch} ({XIAOAI_SPP_UUID}) falló: {e}");
+                                    fd2d_err = Some(e);
                                 }
                             }
                         }
                     }
 
-                    Err(last_err)
+                    let _ = STANDARD_SPP_UUID; // reservado solo para diagnóstico en --probe
+                    if let Some(err) = fd2d_err {
+                        if is_peer_still_connected(mac_u64) {
+                            return Err(TransportError::ChannelBusy(err.to_string()));
+                        }
+                        return Err(err);
+                    }
+                    Err(TransportError::ServiceNotFound)
                 })
                 .await
                 .map_err(|e| TransportError::Io(e.to_string()))??;

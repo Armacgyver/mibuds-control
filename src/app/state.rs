@@ -20,11 +20,90 @@ use crate::protocol::commands::{
     SoundScene, SpatialAudioState, TransparencyLevel, WearState,
 };
 use crate::protocol::frame::Frame;
-use crate::transport::{EarbudTransport, TransportEvent};
+use crate::transport::{EarbudTransport, TransportError, TransportEvent};
 
 /// Ventana de asentamiento para que los Redmi Buds 6 Pro completen el cambio de modo
 /// (tono/transición de firmware) antes de aceptar una lectura divergente.
 pub const NOISE_SETTLE_WINDOW: Duration = Duration::from_millis(1800);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollDecision {
+    Skip,
+    AttemptNow,
+    DeviceWentOffline,
+}
+
+/// Política de reintento progresivo para no bombardear el canal RFCOMM cuando el teléfono
+/// lo mantiene ocupado en modo multipunto.
+#[derive(Debug, Clone, Default)]
+pub struct ReconnectPolicy {
+    pub consecutive_failures: u32,
+    pub next_attempt_at: Option<Instant>,
+    pub last_windows_present: bool,
+}
+
+impl ReconnectPolicy {
+    pub fn backoff_duration(consecutive_failures: u32, channel_busy: bool) -> Duration {
+        let secs = if channel_busy {
+            match consecutive_failures {
+                0 | 1 => 15,
+                2 => 30,
+                _ => 60,
+            }
+        } else {
+            match consecutive_failures {
+                0 | 1 => 10,
+                2 => 20,
+                _ => 60,
+            }
+        };
+        Duration::from_secs(secs)
+    }
+
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_attempt_at = None;
+        self.last_windows_present = true;
+    }
+
+    pub fn record_failure(&mut self, now: Instant, channel_busy: bool) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = Self::backoff_duration(self.consecutive_failures, channel_busy);
+        self.next_attempt_at = Some(now + delay);
+        self.last_windows_present = true;
+    }
+
+    pub fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_attempt_at = None;
+    }
+
+    pub fn evaluate_poll(&mut self, now: Instant, windows_present: bool) -> PollDecision {
+        let was_present = self.last_windows_present;
+        self.last_windows_present = windows_present;
+
+        if !windows_present {
+            self.reset();
+            return if was_present {
+                PollDecision::DeviceWentOffline
+            } else {
+                PollDecision::Skip
+            };
+        }
+
+        // Si los audífonos acaban de aparecer en Windows (false -> true), intentar de inmediato.
+        if !was_present {
+            self.reset();
+            return PollDecision::AttemptNow;
+        }
+
+        match self.next_attempt_at {
+            None => PollDecision::AttemptNow,
+            Some(deadline) if now >= deadline => PollDecision::AttemptNow,
+            Some(_) => PollDecision::Skip,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IncomingOutcome {
@@ -43,6 +122,10 @@ pub struct AppState {
     pub transport_label: String,
     pub is_demo: bool,
     pub status_message: String,
+    pub channel_busy: bool,
+    pub channel_busy_detail: Option<String>,
+    pub channel_released: bool,
+    pub last_known_noise_mode: Option<NoiseMode>,
     pub noise_mode: NoiseMode,
     /// `true` solo después de recibir el modo real vía `0xF3`/`0xF4` (`0x000B`) o fijarlo el usuario.
     pub noise_mode_known: bool,
@@ -87,6 +170,8 @@ impl AppState {
     }
 
     /// Limpia todo el estado dinámico al desconectarse para que la interfaz nunca muestre datos viejos.
+    /// Los indicadores multipunto (`channel_busy`, `channel_released`, `last_known_noise_mode`)
+    /// los controla explícitamente cada transición.
     pub fn clear_device_session(&mut self) {
         self.connected = false;
         self.transport_label = "Sin conexión".to_string();
@@ -122,6 +207,10 @@ impl Default for AppState {
             transport_label: "Sin conexión".to_string(),
             is_demo: false,
             status_message: "Listo para conectar".to_string(),
+            channel_busy: false,
+            channel_busy_detail: None,
+            channel_released: false,
+            last_known_noise_mode: None,
             noise_mode: NoiseMode::Off,
             noise_mode_known: false,
             pending_noise: None,
@@ -159,6 +248,7 @@ pub type SharedState = Arc<Mutex<AppState>>;
 pub enum AppCommand {
     Connect,
     Disconnect,
+    ReleaseChannel { auto: bool },
     RefreshInfo,
     RefreshAll,
     RefreshNoise,
@@ -241,13 +331,25 @@ impl Controller {
             TransportEvent::Connected { device_name } => {
                 st.clear_device_session();
                 st.connected = true;
+                st.channel_busy = false;
+                st.channel_busy_detail = None;
+                st.channel_released = false;
                 st.device_name = device_name;
                 st.connected_at = Some(Instant::now());
                 st.status_message = "Conectado · sincronizando...".to_string();
                 IncomingOutcome::default()
             }
             TransportEvent::Disconnected { reason } => {
+                // `transport.disconnect()` emite un evento broadcast asíncrono después de
+                // `ReleaseChannel`; no sobrescribir el estado "canal liberado".
+                if st.channel_released && !st.connected {
+                    return IncomingOutcome::default();
+                }
                 st.clear_device_session();
+                st.channel_busy = false;
+                st.channel_busy_detail = None;
+                st.channel_released = false;
+                st.last_known_noise_mode = None;
                 st.status_message = format!("Desconectado: {reason}");
                 IncomingOutcome::default()
             }
@@ -311,6 +413,7 @@ impl Controller {
         if accept {
             st.noise_mode = mode;
             st.noise_mode_known = true;
+            st.last_known_noise_mode = Some(mode);
             match mode {
                 NoiseMode::Anc => {
                     let clamped = level.min(19);
@@ -471,6 +574,9 @@ impl Controller {
                         let mut st = self.state.lock().unwrap();
                         st.clear_device_session();
                         st.connected = true;
+                        st.channel_busy = false;
+                        st.channel_busy_detail = None;
+                        st.channel_released = false;
                         st.device_name = name;
                         st.transport_label = label;
                         st.connected_at = Some(Instant::now());
@@ -484,9 +590,23 @@ impl Controller {
                         // Luego el resto de características de Redmi Buds 6 Pro
                         frames.extend(self.build_extended_read_frames());
                     }
+                    Err(TransportError::ChannelBusy(detail)) => {
+                        let mut st = self.state.lock().unwrap();
+                        st.clear_device_session();
+                        st.channel_busy = true;
+                        st.channel_busy_detail = Some(detail.clone());
+                        st.channel_released = false;
+                        st.status_message =
+                            "Canal de control ocupado por otro dispositivo (ej. teléfono)"
+                                .to_string();
+                        warn!("Canal MIWEAR ocupado por otro dispositivo: {detail}");
+                    }
                     Err(e) => {
                         let mut st = self.state.lock().unwrap();
                         st.clear_device_session();
+                        st.channel_busy = false;
+                        st.channel_busy_detail = None;
+                        st.channel_released = false;
                         st.status_message = format!("Error: {e}");
                         warn!("Error al conectar: {e}");
                     }
@@ -496,7 +616,36 @@ impl Controller {
                 let _ = transport.disconnect().await;
                 let mut st = self.state.lock().unwrap();
                 st.clear_device_session();
+                st.channel_busy = false;
+                st.channel_busy_detail = None;
+                st.channel_released = false;
+                st.last_known_noise_mode = None;
                 st.status_message = "Desconectado".to_string();
+            }
+            AppCommand::ReleaseChannel { auto } => {
+                let prev_mode = {
+                    let st = self.state.lock().unwrap();
+                    if st.noise_mode_known {
+                        Some(st.noise_mode)
+                    } else {
+                        st.last_known_noise_mode
+                    }
+                };
+                // Fijar `channel_released = true` antes del broadcast asíncrono de `disconnect()`.
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.clear_device_session();
+                    st.channel_busy = false;
+                    st.channel_busy_detail = None;
+                    st.channel_released = true;
+                    st.last_known_noise_mode = prev_mode;
+                    st.status_message = if auto {
+                        "Modo compartido · canal libre para el teléfono".to_string()
+                    } else {
+                        "Canal liberado para otro dispositivo (ej. teléfono)".to_string()
+                    };
+                }
+                let _ = transport.disconnect().await;
             }
             AppCommand::RefreshInfo => {
                 let skip_noise = self.state.lock().unwrap().has_active_pending_noise();
@@ -534,13 +683,17 @@ impl Controller {
                 let epoch = self.next_noise_epoch();
                 let next = {
                     let mut st = self.state.lock().unwrap();
-                    let next = if st.noise_mode_known {
-                        st.noise_mode.next_in_rotation()
+                    let base = if st.noise_mode_known {
+                        Some(st.noise_mode)
                     } else {
-                        NoiseMode::Anc
+                        st.last_known_noise_mode
                     };
+                    let next = base
+                        .map(|m| m.next_in_rotation())
+                        .unwrap_or(NoiseMode::Anc);
                     st.noise_mode = next;
                     st.noise_mode_known = true;
+                    st.last_known_noise_mode = Some(next);
                     st.pending_noise = Some((next, Instant::now() + NOISE_SETTLE_WINDOW, epoch));
                     st.status_message = format!("Rotado a {}", next.label_es());
                     next
@@ -555,6 +708,7 @@ impl Controller {
                     let mut st = self.state.lock().unwrap();
                     st.noise_mode = mode;
                     st.noise_mode_known = true;
+                    st.last_known_noise_mode = Some(mode);
                     st.pending_noise = Some((mode, Instant::now() + NOISE_SETTLE_WINDOW, epoch));
                     st.status_message = format!("Modo: {}", mode.label_es());
                 }
@@ -769,6 +923,10 @@ impl Controller {
                 let _ = transport.disconnect().await;
                 let mut st = self.state.lock().unwrap();
                 st.clear_device_session();
+                st.channel_busy = false;
+                st.channel_busy_detail = None;
+                st.channel_released = false;
+                st.last_known_noise_mode = None;
                 st.status_message = "Desconectado: enlace perdido".to_string();
                 return None;
             }
@@ -1131,5 +1289,138 @@ mod tests {
                 .as_deref(),
             Some("Batería baja: Izq. 16%")
         );
+    }
+
+    struct BusyTransport {
+        tx: tokio::sync::broadcast::Sender<TransportEvent>,
+    }
+
+    #[async_trait::async_trait]
+    impl EarbudTransport for BusyTransport {
+        fn transport_name(&self) -> &'static str {
+            "RFCOMM (test)"
+        }
+        async fn connect(&mut self) -> Result<String, TransportError> {
+            Err(TransportError::ChannelBusy("MIWEAR ocupado".into()))
+        }
+        async fn disconnect(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+        async fn send_frame(&self, _frame: &Frame) -> Result<(), TransportError> {
+            Err(TransportError::NotConnected)
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<TransportEvent> {
+            self.tx.subscribe()
+        }
+        fn is_connected(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn reconnect_policy_backs_off_and_resets_on_presence_edge() {
+        let mut policy = ReconnectPolicy::default();
+        let t0 = Instant::now();
+
+        assert_eq!(policy.evaluate_poll(t0, true), PollDecision::AttemptNow);
+
+        policy.record_failure(t0, true);
+        assert_eq!(
+            policy.evaluate_poll(t0 + Duration::from_secs(14), true),
+            PollDecision::Skip
+        );
+        assert_eq!(
+            policy.evaluate_poll(t0 + Duration::from_secs(15), true),
+            PollDecision::AttemptNow
+        );
+
+        policy.record_failure(t0 + Duration::from_secs(15), true);
+        assert_eq!(
+            policy.evaluate_poll(t0 + Duration::from_secs(44), true),
+            PollDecision::Skip
+        );
+        assert_eq!(
+            policy.evaluate_poll(t0 + Duration::from_secs(45), true),
+            PollDecision::AttemptNow
+        );
+
+        policy.record_failure(t0 + Duration::from_secs(45), true);
+        assert_eq!(
+            policy.evaluate_poll(t0 + Duration::from_secs(104), true),
+            PollDecision::Skip
+        );
+        assert_eq!(
+            policy.evaluate_poll(t0 + Duration::from_secs(105), true),
+            PollDecision::AttemptNow
+        );
+
+        // Desconectado de Windows -> avisa DeviceWentOffline y resetea backoff.
+        assert_eq!(
+            policy.evaluate_poll(t0 + Duration::from_secs(106), false),
+            PollDecision::DeviceWentOffline
+        );
+        // Al reaparecer en Windows (false -> true) reintenta de inmediato.
+        assert_eq!(
+            policy.evaluate_poll(t0 + Duration::from_secs(107), true),
+            PollDecision::AttemptNow
+        );
+    }
+
+    #[tokio::test]
+    async fn release_channel_preserves_last_mode_and_ignores_trailing_disconnect() {
+        let state = Arc::new(Mutex::new(AppState::default()));
+        let controller = Controller::new(state.clone());
+        let mut mock = MockTransport::new();
+
+        controller.execute(&mut mock, AppCommand::Connect).await;
+        controller
+            .execute(&mut mock, AppCommand::SetNoiseMode(NoiseMode::Anc))
+            .await;
+
+        controller
+            .execute(&mut mock, AppCommand::ReleaseChannel { auto: false })
+            .await;
+
+        {
+            let st = state.lock().unwrap();
+            assert!(!st.connected);
+            assert!(st.channel_released);
+            assert!(!st.channel_busy);
+            assert_eq!(st.last_known_noise_mode, Some(NoiseMode::Anc));
+        }
+
+        // Evento broadcast tardío emitido por `transport.disconnect()` no debe borrar `channel_released`.
+        controller.apply_incoming_event(TransportEvent::Disconnected {
+            reason: "Desconexión manual".into(),
+        });
+        {
+            let st = state.lock().unwrap();
+            assert!(st.channel_released);
+            assert_eq!(st.last_known_noise_mode, Some(NoiseMode::Anc));
+            assert!(st.status_message.contains("Canal liberado"));
+        }
+
+        // Al despertar y rotar, debe avanzar desde ANC hacia Transparency.
+        controller.execute(&mut mock, AppCommand::Connect).await;
+        controller
+            .execute(&mut mock, AppCommand::RotateNoiseMode)
+            .await;
+        assert_eq!(state.lock().unwrap().noise_mode, NoiseMode::Transparency);
+    }
+
+    #[tokio::test]
+    async fn channel_busy_error_sets_flag_and_clear_status() {
+        let state = Arc::new(Mutex::new(AppState::default()));
+        let controller = Controller::new(state.clone());
+        let (tx, _) = tokio::sync::broadcast::channel(4);
+        let mut busy = BusyTransport { tx };
+
+        controller.execute(&mut busy, AppCommand::Connect).await;
+        let st = state.lock().unwrap();
+        assert!(!st.connected);
+        assert!(st.channel_busy);
+        assert!(!st.channel_released);
+        assert_eq!(st.channel_busy_detail.as_deref(), Some("MIWEAR ocupado"));
+        assert!(st.status_message.contains("ocupado"));
     }
 }
