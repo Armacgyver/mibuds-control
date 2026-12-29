@@ -9,11 +9,15 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 use crate::protocol::commands::{
-    build_get_device_info, build_get_noise_state, build_get_wear_state, build_set_anc_level,
-    build_set_dual_connection, build_set_eq_preset, build_set_low_latency, build_set_noise_mode,
+    build_find_device, build_get_config, build_get_device_info, build_get_noise_state,
+    build_get_sound_scene, build_get_spatial_state, build_get_wear_state, build_set_adaptive_anc,
+    build_set_adaptive_audio, build_set_anc_raw_level, build_set_auto_answer,
+    build_set_dual_connection, build_set_eq_preset, build_set_gesture, build_set_low_latency,
+    build_set_noise_cycle, build_set_noise_mode, build_set_sound_scene, build_set_spatial_audio,
     build_set_transparency_level, build_set_wear_detection, opcode, parse_config_snapshot,
-    parse_device_info_tlv, AncLevel, BatteryStatus, EqPreset, NoiseMode, TransparencyLevel,
-    WearState,
+    parse_device_info_tlv, parse_run_info_tlv, AncLevel, BatteryStatus, ConfigCode, EarbudSide,
+    EqPreset, FindTarget, GestureAction, GestureBindings, GestureType, NoiseCycle, NoiseMode,
+    SoundScene, SpatialAudioState, TransparencyLevel, WearState,
 };
 use crate::protocol::frame::Frame;
 use crate::transport::{EarbudTransport, TransportEvent};
@@ -22,12 +26,14 @@ use crate::transport::{EarbudTransport, TransportEvent};
 /// (tono/transición de firmware) antes de aceptar una lectura divergente.
 pub const NOISE_SETTLE_WINDOW: Duration = Duration::from_millis(1800);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IncomingOutcome {
     /// Cambió el estado de carga o colocación de algún auricular -> reconsultar `0x000B`.
     pub physical_state_changed: bool,
     /// Los audífonos rechazaron un comando `SET_DEVICE_INFO` -> reconsultar modo real de inmediato.
     pub noise_write_rejected: bool,
+    /// Mensaje opcional si un auricular cruzó el umbral de batería baja (<= 20%).
+    pub low_battery_alert: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,17 +49,31 @@ pub struct AppState {
     /// Escritura manual en curso esperando confirmación real: `(modo_objetivo, deadline, epoch)`.
     pub pending_noise: Option<(NoiseMode, Instant, u64)>,
     pub wear_state: Option<WearState>,
-    pub adaptive_anc: Option<bool>,
     pub anc_level: AncLevel,
+    /// Escala continua de 20 pasos (`0..=19`) soportada por Redmi Buds 6 Pro (`o76gl`).
+    pub anc_level_raw: u8,
     pub transparency_level: TransparencyLevel,
+    pub adaptive_anc: Option<bool>,
+    pub adaptive_audio: Option<bool>,
     pub battery: BatteryStatus,
-    pub wear_detection: bool,
-    pub low_latency: bool,
-    pub dual_connection: bool,
-    pub eq_preset: EqPreset,
+    pub wear_detection: Option<bool>,
+    pub low_latency: Option<bool>,
+    pub dual_connection: Option<bool>,
+    pub auto_answer: Option<bool>,
+    pub eq_preset: Option<EqPreset>,
+    pub spatial: SpatialAudioState,
+    pub gestures: GestureBindings,
+    pub noise_cycle_left: Option<NoiseCycle>,
+    pub noise_cycle_right: Option<NoiseCycle>,
+    pub find_ringing: Option<FindTarget>,
     pub firmware: Option<String>,
+    pub hardware_id: Option<String>,
     pub last_tx_hex: Option<String>,
     pub last_rx_hex: Option<String>,
+    pub last_rx_at: Option<Instant>,
+    pub connected_at: Option<Instant>,
+    /// `(izq_notificado, der_notificado)` para evitar spam de alertas <= 20%.
+    pub low_battery_notified: (bool, bool),
 }
 
 impl AppState {
@@ -64,6 +84,33 @@ impl AppState {
     pub fn has_active_pending_noise(&self) -> bool {
         self.pending_noise
             .is_some_and(|(_, deadline, _)| Instant::now() < deadline)
+    }
+
+    /// Limpia todo el estado dinámico al desconectarse para que la interfaz nunca muestre datos viejos.
+    pub fn clear_device_session(&mut self) {
+        self.connected = false;
+        self.transport_label = "Sin conexión".to_string();
+        self.battery = BatteryStatus::default();
+        self.noise_mode_known = false;
+        self.pending_noise = None;
+        self.wear_state = None;
+        self.adaptive_anc = None;
+        self.adaptive_audio = None;
+        self.auto_answer = None;
+        self.low_latency = None;
+        self.dual_connection = None;
+        self.wear_detection = None;
+        self.eq_preset = None;
+        self.spatial = SpatialAudioState::default();
+        self.gestures = GestureBindings::default();
+        self.noise_cycle_left = None;
+        self.noise_cycle_right = None;
+        self.find_ringing = None;
+        self.firmware = None;
+        self.hardware_id = None;
+        self.last_rx_at = None;
+        self.connected_at = None;
+        self.low_battery_notified = (false, false);
     }
 }
 
@@ -79,17 +126,29 @@ impl Default for AppState {
             noise_mode_known: false,
             pending_noise: None,
             wear_state: None,
-            adaptive_anc: None,
             anc_level: AncLevel::Balanced,
+            anc_level_raw: 10,
             transparency_level: TransparencyLevel::Normal,
+            adaptive_anc: None,
+            adaptive_audio: None,
             battery: BatteryStatus::default(),
-            wear_detection: true,
-            low_latency: false,
-            dual_connection: true,
-            eq_preset: EqPreset::Standard,
+            wear_detection: None,
+            low_latency: None,
+            dual_connection: None,
+            auto_answer: None,
+            eq_preset: None,
+            spatial: SpatialAudioState::default(),
+            gestures: GestureBindings::default(),
+            noise_cycle_left: None,
+            noise_cycle_right: None,
+            find_ringing: None,
             firmware: None,
+            hardware_id: None,
             last_tx_hex: None,
             last_rx_hex: None,
+            last_rx_at: None,
+            connected_at: None,
+            low_battery_notified: (false, false),
         }
     }
 }
@@ -101,16 +160,40 @@ pub enum AppCommand {
     Connect,
     Disconnect,
     RefreshInfo,
+    RefreshAll,
     RefreshNoise,
     VerifyNoise(u64),
     RotateNoiseMode,
     SetNoiseMode(NoiseMode),
     SetAncLevel(AncLevel),
+    SetAncRawLevel(u8),
     SetTransparencyLevel(TransparencyLevel),
+    SetAdaptiveAnc(bool),
+    SetAdaptiveAudio(bool),
     SetWearDetection(bool),
     SetLowLatency(bool),
     SetDualConnection(bool),
+    SetAutoAnswer(bool),
     SetEqPreset(EqPreset),
+    SetSpatialAudio {
+        enabled: bool,
+        head_tracking: bool,
+    },
+    SetSoundScene {
+        enabled: bool,
+        scene: SoundScene,
+    },
+    SetGesture {
+        gesture: GestureType,
+        side: EarbudSide,
+        action: GestureAction,
+    },
+    SetNoiseCycle {
+        side: EarbudSide,
+        cycle: NoiseCycle,
+    },
+    StartFindEarbuds(FindTarget),
+    StopFindEarbuds,
 }
 
 pub struct Controller {
@@ -136,31 +219,112 @@ impl Controller {
         self.noise_epoch.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Aplica un evento entrante e indica si conviene disparar una consulta de seguimiento.
+    fn build_extended_read_frames(&self) -> Vec<Frame> {
+        vec![
+            build_get_config(self.next_seq(), ConfigCode::WearDetection),
+            build_get_config(self.next_seq(), ConfigCode::DualConnection),
+            build_get_config(self.next_seq(), ConfigCode::AutoAnswer),
+            build_get_config(self.next_seq(), ConfigCode::EqPreset),
+            build_get_config(self.next_seq(), ConfigCode::AdaptiveAudio),
+            build_get_config(self.next_seq(), ConfigCode::LowLatency),
+            build_get_spatial_state(self.next_seq()),
+            build_get_sound_scene(self.next_seq()),
+            build_get_config(self.next_seq(), ConfigCode::Gestures),
+            build_get_config(self.next_seq(), ConfigCode::LongPressCycle),
+        ]
+    }
+
+    /// Aplica un evento entrante e indica si conviene disparar consultas o alertas.
     pub fn apply_incoming_event(&self, event: TransportEvent) -> IncomingOutcome {
         let mut st = self.state.lock().unwrap();
         match event {
             TransportEvent::Connected { device_name } => {
+                st.clear_device_session();
                 st.connected = true;
                 st.device_name = device_name;
-                st.noise_mode_known = false;
-                st.pending_noise = None;
-                st.wear_state = None;
+                st.connected_at = Some(Instant::now());
                 st.status_message = "Conectado · sincronizando...".to_string();
                 IncomingOutcome::default()
             }
             TransportEvent::Disconnected { reason } => {
-                st.connected = false;
-                st.noise_mode_known = false;
-                st.pending_noise = None;
-                st.wear_state = None;
+                st.clear_device_session();
                 st.status_message = format!("Desconectado: {reason}");
                 IncomingOutcome::default()
             }
             TransportEvent::FrameReceived(frame) => {
                 st.last_rx_hex = Some(frame.to_hex());
+                st.last_rx_at = Some(Instant::now());
                 self.apply_frame_locked(&mut st, &frame)
             }
+        }
+    }
+
+    fn check_low_battery(st: &mut AppState) -> Option<String> {
+        let mut low_sides = Vec::new();
+        match st.battery.left.percent {
+            Some(p) if !st.battery.left.charging && p <= 20 => {
+                if !st.low_battery_notified.0 {
+                    st.low_battery_notified.0 = true;
+                    low_sides.push(format!("Izq. {p}%"));
+                }
+            }
+            Some(p) if st.battery.left.charging || p >= 25 => {
+                st.low_battery_notified.0 = false;
+            }
+            _ => {}
+        }
+        match st.battery.right.percent {
+            Some(p) if !st.battery.right.charging && p <= 20 => {
+                if !st.low_battery_notified.1 {
+                    st.low_battery_notified.1 = true;
+                    low_sides.push(format!("Der. {p}%"));
+                }
+            }
+            Some(p) if st.battery.right.charging || p >= 25 => {
+                st.low_battery_notified.1 = false;
+            }
+            _ => {}
+        }
+        if low_sides.is_empty() {
+            None
+        } else {
+            Some(format!("Batería baja: {}", low_sides.join(" · ")))
+        }
+    }
+
+    fn apply_noise_reading(st: &mut AppState, mode: NoiseMode, level: u8) {
+        let accept = match st.pending_noise {
+            Some((target, deadline, _)) => {
+                if mode == target {
+                    st.pending_noise = None;
+                    true
+                } else if Instant::now() < deadline {
+                    false
+                } else {
+                    st.pending_noise = None;
+                    true
+                }
+            }
+            None => true,
+        };
+
+        if accept {
+            st.noise_mode = mode;
+            st.noise_mode_known = true;
+            match mode {
+                NoiseMode::Anc => {
+                    let clamped = level.min(19);
+                    st.anc_level_raw = clamped;
+                    st.anc_level = AncLevel::from_raw_level(clamped);
+                }
+                NoiseMode::Transparency => {
+                    if let Some(lvl) = TransparencyLevel::from_byte(level) {
+                        st.transparency_level = lvl;
+                    }
+                }
+                NoiseMode::Off => {}
+            }
+            st.status_message = format!("Modo: {}", mode.label_es());
         }
     }
 
@@ -196,49 +360,33 @@ impl Controller {
                     if left_flipped || right_flipped {
                         outcome.physical_state_changed = true;
                     }
+                    outcome.low_battery_alert = Self::check_low_battery(st);
+                }
+                if let Some(name) = info.name {
+                    if !name.is_empty() {
+                        st.device_name = name;
+                    }
                 }
                 if let Some(fw) = info.firmware {
                     st.firmware = Some(fw);
+                }
+                if let Some(hw) = info.hardware {
+                    st.hardware_id = Some(hw);
+                }
+            }
+            opcode::GET_DEVICE_RUN_INFO => {
+                let run = parse_run_info_tlv(&frame.payload);
+                if let Some(mode) = run.noise_mode {
+                    Self::apply_noise_reading(st, mode, st.anc_level_raw);
+                }
+                if let Some(wear_det) = run.wear_detection {
+                    st.wear_detection = Some(wear_det);
                 }
             }
             opcode::GET_CONFIG | opcode::NOTIFY_CONFIG => {
                 let snap = parse_config_snapshot(&frame.payload);
                 if let Some((mode, level)) = snap.noise {
-                    let accept = match st.pending_noise {
-                        Some((target, deadline, _)) => {
-                            if mode == target {
-                                st.pending_noise = None;
-                                true
-                            } else if Instant::now() < deadline {
-                                // Ignorar lectura obsoleta/intermedia mientras el auricular termina de cambiar.
-                                false
-                            } else {
-                                // Venció la ventana de asentamiento y el auricular sigue en otro modo.
-                                st.pending_noise = None;
-                                true
-                            }
-                        }
-                        None => true,
-                    };
-
-                    if accept {
-                        st.noise_mode = mode;
-                        st.noise_mode_known = true;
-                        match mode {
-                            NoiseMode::Anc => {
-                                if let Some(lvl) = AncLevel::from_byte(level) {
-                                    st.anc_level = lvl;
-                                }
-                            }
-                            NoiseMode::Transparency => {
-                                if let Some(lvl) = TransparencyLevel::from_byte(level) {
-                                    st.transparency_level = lvl;
-                                }
-                            }
-                            NoiseMode::Off => {}
-                        }
-                        st.status_message = format!("Modo: {}", mode.label_es());
-                    }
+                    Self::apply_noise_reading(st, mode, level);
                 }
                 if let Some(wear) = snap.wear {
                     if let Some(prev) = st.wear_state {
@@ -251,6 +399,53 @@ impl Controller {
                 if let Some(adaptive) = snap.adaptive_anc {
                     st.adaptive_anc = Some(adaptive);
                 }
+                if let Some(adaptive_audio) = snap.adaptive_audio {
+                    st.adaptive_audio = Some(adaptive_audio);
+                }
+                if let Some(auto_answer) = snap.auto_answer {
+                    st.auto_answer = Some(auto_answer);
+                }
+                if let Some(dual) = snap.dual_connection {
+                    st.dual_connection = Some(dual);
+                }
+                if let Some(wear_det) = snap.wear_detection {
+                    st.wear_detection = Some(wear_det);
+                }
+                if let Some(low_lat) = snap.low_latency {
+                    st.low_latency = Some(low_lat);
+                }
+                if let Some(eq) = snap.eq_preset {
+                    st.eq_preset = Some(eq);
+                }
+                if let Some((spatial_on, head_on, raw)) = snap.spatial {
+                    st.spatial.spatial_enabled = Some(spatial_on);
+                    st.spatial.head_tracking = Some(head_on);
+                    st.spatial.raw_spatial_byte = Some(raw);
+                }
+                if let Some((scene_on, scene)) = snap.sound_scene {
+                    st.spatial.scene_enabled = Some(scene_on);
+                    if scene.is_some() {
+                        st.spatial.scene = scene;
+                    }
+                }
+                if let Some(gestures) = snap.gestures {
+                    for (gt, left_b, right_b) in gestures {
+                        if let Some(act) = GestureAction::from_wire_byte(left_b, gt) {
+                            st.gestures.set(gt, EarbudSide::Left, act);
+                        }
+                        if let Some(act) = GestureAction::from_wire_byte(right_b, gt) {
+                            st.gestures.set(gt, EarbudSide::Right, act);
+                        }
+                    }
+                }
+                if let Some((left_c, right_c)) = snap.noise_cycle {
+                    if left_c.is_some() {
+                        st.noise_cycle_left = left_c;
+                    }
+                    if right_c.is_some() {
+                        st.noise_cycle_right = right_c;
+                    }
+                }
             }
             _ => {}
         }
@@ -259,8 +454,7 @@ impl Controller {
     }
 
     /// Ejecuta un comando sobre el transporte. Si se inició un cambio manual de modo de ruido,
-    /// devuelve `Some(epoch)` para que el bucle principal programe la verificación sin bloquear
-    /// el canal de comandos.
+    /// devuelve `Some(epoch)` para programar la verificación sin bloquear el canal de comandos.
     pub async fn execute(
         &self,
         transport: &mut dyn EarbudTransport,
@@ -275,24 +469,24 @@ impl Controller {
                 match transport.connect().await {
                     Ok(name) => {
                         let mut st = self.state.lock().unwrap();
+                        st.clear_device_session();
                         st.connected = true;
                         st.device_name = name;
                         st.transport_label = label;
-                        st.noise_mode_known = false;
-                        st.pending_noise = None;
-                        st.wear_state = None;
+                        st.connected_at = Some(Instant::now());
                         st.status_message = "Conectado · sincronizando...".to_string();
                         drop(st);
+                        // Primero lo crítico
                         frames.push(build_get_device_info(self.next_seq()));
                         frames.push(build_get_noise_state(self.next_seq()));
                         frames.push(build_get_wear_state(self.next_seq()));
+                        frames.push(build_get_config(self.next_seq(), ConfigCode::AdaptiveAnc));
+                        // Luego el resto de características de Redmi Buds 6 Pro
+                        frames.extend(self.build_extended_read_frames());
                     }
                     Err(e) => {
                         let mut st = self.state.lock().unwrap();
-                        st.connected = false;
-                        st.noise_mode_known = false;
-                        st.pending_noise = None;
-                        st.wear_state = None;
+                        st.clear_device_session();
                         st.status_message = format!("Error: {e}");
                         warn!("Error al conectar: {e}");
                     }
@@ -301,10 +495,7 @@ impl Controller {
             AppCommand::Disconnect => {
                 let _ = transport.disconnect().await;
                 let mut st = self.state.lock().unwrap();
-                st.connected = false;
-                st.noise_mode_known = false;
-                st.pending_noise = None;
-                st.wear_state = None;
+                st.clear_device_session();
                 st.status_message = "Desconectado".to_string();
             }
             AppCommand::RefreshInfo => {
@@ -314,6 +505,17 @@ impl Controller {
                     frames.push(build_get_noise_state(self.next_seq()));
                 }
                 frames.push(build_get_wear_state(self.next_seq()));
+                frames.push(build_get_config(self.next_seq(), ConfigCode::AdaptiveAnc));
+            }
+            AppCommand::RefreshAll => {
+                let skip_noise = self.state.lock().unwrap().has_active_pending_noise();
+                frames.push(build_get_device_info(self.next_seq()));
+                if !skip_noise {
+                    frames.push(build_get_noise_state(self.next_seq()));
+                }
+                frames.push(build_get_wear_state(self.next_seq()));
+                frames.push(build_get_config(self.next_seq(), ConfigCode::AdaptiveAnc));
+                frames.extend(self.build_extended_read_frames());
             }
             AppCommand::RefreshNoise => {
                 let skip_noise = self.state.lock().unwrap().has_active_pending_noise();
@@ -360,12 +562,24 @@ impl Controller {
                 initiated_epoch = Some(epoch);
             }
             AppCommand::SetAncLevel(level) => {
+                let raw = level.to_o76gl_level();
                 {
                     let mut st = self.state.lock().unwrap();
                     st.anc_level = level;
+                    st.anc_level_raw = raw;
                     st.status_message = format!("Intensidad ANC: {}", level.label_es());
                 }
-                frames.push(build_set_anc_level(self.next_seq(), level));
+                frames.push(build_set_anc_raw_level(self.next_seq(), raw));
+            }
+            AppCommand::SetAncRawLevel(level) => {
+                let clamped = level.min(19);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.anc_level_raw = clamped;
+                    st.anc_level = AncLevel::from_raw_level(clamped);
+                    st.status_message = format!("Intensidad ANC: nivel {}/19", clamped);
+                }
+                frames.push(build_set_anc_raw_level(self.next_seq(), clamped));
             }
             AppCommand::SetTransparencyLevel(level) => {
                 {
@@ -375,10 +589,34 @@ impl Controller {
                 }
                 frames.push(build_set_transparency_level(self.next_seq(), level));
             }
+            AppCommand::SetAdaptiveAnc(enabled) => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.adaptive_anc = Some(enabled);
+                    st.status_message = if enabled {
+                        "ANC adaptativo activado".to_string()
+                    } else {
+                        "ANC adaptativo desactivado".to_string()
+                    };
+                }
+                frames.push(build_set_adaptive_anc(self.next_seq(), enabled));
+            }
+            AppCommand::SetAdaptiveAudio(enabled) => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.adaptive_audio = Some(enabled);
+                    st.status_message = if enabled {
+                        "Sonido adaptativo activado".to_string()
+                    } else {
+                        "Sonido adaptativo desactivado".to_string()
+                    };
+                }
+                frames.push(build_set_adaptive_audio(self.next_seq(), enabled));
+            }
             AppCommand::SetWearDetection(enabled) => {
                 {
                     let mut st = self.state.lock().unwrap();
-                    st.wear_detection = enabled;
+                    st.wear_detection = Some(enabled);
                     st.status_message = if enabled {
                         "Detección de oído activada".to_string()
                     } else {
@@ -390,7 +628,7 @@ impl Controller {
             AppCommand::SetLowLatency(enabled) => {
                 {
                     let mut st = self.state.lock().unwrap();
-                    st.low_latency = enabled;
+                    st.low_latency = Some(enabled);
                     st.status_message = if enabled {
                         "Baja latencia activada".to_string()
                     } else {
@@ -402,7 +640,7 @@ impl Controller {
             AppCommand::SetDualConnection(enabled) => {
                 {
                     let mut st = self.state.lock().unwrap();
-                    st.dual_connection = enabled;
+                    st.dual_connection = Some(enabled);
                     st.status_message = if enabled {
                         "Conexión dual activada".to_string()
                     } else {
@@ -411,31 +649,127 @@ impl Controller {
                 }
                 frames.push(build_set_dual_connection(self.next_seq(), enabled));
             }
+            AppCommand::SetAutoAnswer(enabled) => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.auto_answer = Some(enabled);
+                    st.status_message = if enabled {
+                        "Respuesta automática activada".to_string()
+                    } else {
+                        "Respuesta automática desactivada".to_string()
+                    };
+                }
+                frames.push(build_set_auto_answer(self.next_seq(), enabled));
+            }
             AppCommand::SetEqPreset(preset) => {
                 {
                     let mut st = self.state.lock().unwrap();
-                    st.eq_preset = preset;
+                    st.eq_preset = Some(preset);
                     st.status_message = format!("Ecualizador: {}", preset.label_es());
                 }
                 frames.push(build_set_eq_preset(self.next_seq(), preset));
+            }
+            AppCommand::SetSpatialAudio {
+                enabled,
+                head_tracking,
+            } => {
+                let effective_head = enabled && head_tracking;
+                let base_raw = {
+                    let mut st = self.state.lock().unwrap();
+                    st.spatial.spatial_enabled = Some(enabled);
+                    st.spatial.head_tracking = Some(effective_head);
+                    st.status_message = if enabled {
+                        if effective_head {
+                            "Audio espacial con seguimiento activado".to_string()
+                        } else {
+                            "Audio espacial activado".to_string()
+                        }
+                    } else {
+                        "Audio espacial desactivado".to_string()
+                    };
+                    st.spatial.raw_spatial_byte
+                };
+                frames.push(build_set_spatial_audio(
+                    self.next_seq(),
+                    enabled,
+                    effective_head,
+                    base_raw,
+                ));
+            }
+            AppCommand::SetSoundScene { enabled, scene } => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.spatial.scene_enabled = Some(enabled);
+                    st.spatial.scene = Some(scene);
+                    st.status_message = if enabled {
+                        format!("Escena de sonido: {}", scene.label_es())
+                    } else {
+                        "Escena de sonido desactivada".to_string()
+                    };
+                }
+                frames.push(build_set_sound_scene(self.next_seq(), enabled, scene));
+            }
+            AppCommand::SetGesture {
+                gesture,
+                side,
+                action,
+            } => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.gestures.set(gesture, side, action);
+                    st.status_message = format!(
+                        "Gesto {}: {}",
+                        gesture.label_es(),
+                        action.label_es()
+                    );
+                }
+                frames.push(build_set_gesture(self.next_seq(), gesture, side, action));
+            }
+            AppCommand::SetNoiseCycle { side, cycle } => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    match side {
+                        EarbudSide::Left => st.noise_cycle_left = Some(cycle),
+                        EarbudSide::Right => st.noise_cycle_right = Some(cycle),
+                    }
+                    st.status_message = format!("Ciclo pulsación larga: {}", cycle.label_es());
+                }
+                frames.push(build_set_noise_cycle(self.next_seq(), side, cycle));
+            }
+            AppCommand::StartFindEarbuds(target) => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.find_ringing = Some(target);
+                    st.status_message = format!("Buscando audífono: {}", target.label_es());
+                }
+                // Igual que Gadgetbridge: enviar stop antes de start para reiniciar el tono limpiamente.
+                frames.push(build_find_device(self.next_seq(), false, FindTarget::Both));
+                frames.push(build_find_device(self.next_seq(), true, target));
+            }
+            AppCommand::StopFindEarbuds => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.find_ringing = None;
+                    st.status_message = "Tono de búsqueda detenido".to_string();
+                }
+                frames.push(build_find_device(self.next_seq(), false, FindTarget::Both));
             }
         }
 
         for (idx, frame) in frames.into_iter().enumerate() {
             if idx > 0 {
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::time::sleep(Duration::from_millis(55)).await;
             }
             {
                 let mut st = self.state.lock().unwrap();
                 st.last_tx_hex = Some(frame.to_hex());
             }
             if let Err(e) = transport.send_frame(&frame).await {
-                let mut st = self.state.lock().unwrap();
-                if initiated_epoch.is_some() {
-                    st.pending_noise = None;
-                }
-                st.status_message = format!("Error al enviar: {e}");
                 warn!("Error enviando trama {}: {e}", frame.to_hex());
+                let _ = transport.disconnect().await;
+                let mut st = self.state.lock().unwrap();
+                st.clear_device_session();
+                st.status_message = "Desconectado: enlace perdido".to_string();
                 return None;
             }
         }
@@ -450,7 +784,7 @@ mod tests {
     use crate::transport::mock::MockTransport;
 
     #[tokio::test]
-    async fn connect_syncs_real_noise_mode_ignoring_attr_04() {
+    async fn connect_syncs_real_noise_mode_and_extended_configs() {
         let state = Arc::new(Mutex::new(AppState::default()));
         let controller = Controller::new(state.clone());
         let mut transport = MockTransport::with_mode(NoiseMode::Transparency);
@@ -465,6 +799,22 @@ mod tests {
         assert!(st.connected);
         assert!(st.noise_mode_known);
         assert_eq!(st.noise_mode, NoiseMode::Transparency);
+        assert_eq!(st.firmware.as_deref(), Some("2.0.6.2"));
+        assert_eq!(st.hardware_id.as_deref(), Some("VID: 0x2717 · PID: 0x509E"));
+        assert_eq!(st.wear_detection, Some(true));
+        assert_eq!(st.dual_connection, Some(true));
+        assert_eq!(st.auto_answer, Some(false));
+        assert_eq!(st.low_latency, Some(false));
+        assert_eq!(st.adaptive_anc, Some(false));
+        assert_eq!(st.adaptive_audio, Some(false));
+        assert_eq!(st.eq_preset, Some(EqPreset::Standard));
+        assert_eq!(st.spatial.spatial_enabled, Some(false));
+        assert_eq!(st.spatial.scene, Some(SoundScene::Music));
+        assert_eq!(
+            st.gestures.get(GestureType::DoubleTap, EarbudSide::Left),
+            Some(GestureAction::PlayPause)
+        );
+        assert_eq!(st.noise_cycle_left, Some(NoiseCycle::All));
         assert_eq!(
             st.wear_state,
             Some(WearState {
@@ -472,6 +822,108 @@ mod tests {
                 right_in_ear: true
             })
         );
+    }
+
+    #[tokio::test]
+    async fn disconnect_clears_battery_and_extended_state() {
+        let state = Arc::new(Mutex::new(AppState::default()));
+        let controller = Controller::new(state.clone());
+        let mut transport = MockTransport::new();
+        let mut rx = transport.subscribe();
+
+        controller.execute(&mut transport, AppCommand::Connect).await;
+        while let Ok(ev) = rx.try_recv() {
+            controller.apply_incoming_event(ev);
+        }
+        assert!(state.lock().unwrap().connected);
+        assert!(state.lock().unwrap().battery.left.percent.is_some());
+
+        controller
+            .execute(&mut transport, AppCommand::Disconnect)
+            .await;
+        while let Ok(ev) = rx.try_recv() {
+            controller.apply_incoming_event(ev);
+        }
+
+        let st = state.lock().unwrap();
+        assert!(!st.connected);
+        assert_eq!(st.battery.left.percent, None);
+        assert_eq!(st.battery.right.percent, None);
+        assert_eq!(st.battery.case.percent, None);
+        assert!(!st.noise_mode_known);
+        assert_eq!(st.wear_state, None);
+        assert_eq!(st.firmware, None);
+        assert_eq!(st.hardware_id, None);
+        assert_eq!(st.eq_preset, None);
+        assert_eq!(st.dual_connection, None);
+        assert_eq!(st.transport_label, "Sin conexión");
+    }
+
+    #[tokio::test]
+    async fn spatial_gestures_and_find_commands_update_state() {
+        let state = Arc::new(Mutex::new(AppState::default()));
+        let controller = Controller::new(state.clone());
+        let mut transport = MockTransport::new();
+        let mut rx = transport.subscribe();
+
+        controller.execute(&mut transport, AppCommand::Connect).await;
+        while let Ok(ev) = rx.try_recv() {
+            controller.apply_incoming_event(ev);
+        }
+        controller
+            .execute(
+                &mut transport,
+                AppCommand::SetSpatialAudio {
+                    enabled: true,
+                    head_tracking: true,
+                },
+            )
+            .await;
+        controller
+            .execute(
+                &mut transport,
+                AppCommand::SetSoundScene {
+                    enabled: true,
+                    scene: SoundScene::Game,
+                },
+            )
+            .await;
+        controller
+            .execute(
+                &mut transport,
+                AppCommand::SetGesture {
+                    gesture: GestureType::TripleTap,
+                    side: EarbudSide::Right,
+                    action: GestureAction::VolumeUp,
+                },
+            )
+            .await;
+        controller
+            .execute(
+                &mut transport,
+                AppCommand::StartFindEarbuds(FindTarget::Left),
+            )
+            .await;
+        while let Ok(ev) = rx.try_recv() {
+            controller.apply_incoming_event(ev);
+        }
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.spatial.spatial_enabled, Some(true));
+        assert_eq!(st.spatial.head_tracking, Some(true));
+        assert_eq!(st.spatial.scene_enabled, Some(true));
+        assert_eq!(st.spatial.scene, Some(SoundScene::Game));
+        assert_eq!(
+            st.gestures.get(GestureType::TripleTap, EarbudSide::Right),
+            Some(GestureAction::VolumeUp)
+        );
+        assert_eq!(st.find_ringing, Some(FindTarget::Left));
+        drop(st);
+
+        controller
+            .execute(&mut transport, AppCommand::StopFindEarbuds)
+            .await;
+        assert_eq!(state.lock().unwrap().find_ringing, None);
     }
 
     #[tokio::test]
@@ -487,7 +939,6 @@ mod tests {
         }
         assert_eq!(state.lock().unwrap().noise_mode, NoiseMode::Anc);
 
-        // ANC -> Transparency
         controller
             .execute(&mut transport, AppCommand::RotateNoiseMode)
             .await;
@@ -496,7 +947,6 @@ mod tests {
         }
         assert_eq!(state.lock().unwrap().noise_mode, NoiseMode::Transparency);
 
-        // Transparency -> Off
         controller
             .execute(&mut transport, AppCommand::RotateNoiseMode)
             .await;
@@ -505,7 +955,6 @@ mod tests {
         }
         assert_eq!(state.lock().unwrap().noise_mode, NoiseMode::Off);
 
-        // Off -> ANC
         controller
             .execute(&mut transport, AppCommand::RotateNoiseMode)
             .await;
@@ -528,14 +977,15 @@ mod tests {
         }
         assert_eq!(state.lock().unwrap().noise_mode, NoiseMode::Anc);
 
-        // Usuario cambia a Transparencia
         let epoch = controller
-            .execute(&mut transport, AppCommand::SetNoiseMode(NoiseMode::Transparency))
+            .execute(
+                &mut transport,
+                AppCommand::SetNoiseMode(NoiseMode::Transparency),
+            )
             .await
             .expect("debe devolver epoch pendiente");
         assert!(state.lock().unwrap().is_pending_epoch(epoch));
 
-        // Llega una lectura obsoleta (de un sondeo previo o transición en curso) diciendo ANC
         let stale = Frame::response(
             opcode::GET_CONFIG,
             0x00,
@@ -543,11 +993,9 @@ mod tests {
             vec![0x04, 0x00, 0x0B, NoiseMode::Anc.to_byte(), 0x00],
         );
         controller.apply_incoming_event(TransportEvent::FrameReceived(stale));
-        // La UI NO debe parpadear ni volver a ANC
         assert_eq!(state.lock().unwrap().noise_mode, NoiseMode::Transparency);
         assert!(state.lock().unwrap().is_pending_epoch(epoch));
 
-        // Cuando llega la confirmación real de Transparencia, se limpia el estado pendiente
         let confirm = Frame::notify(
             opcode::NOTIFY_CONFIG,
             0x9A,
@@ -563,7 +1011,6 @@ mod tests {
         let state = Arc::new(Mutex::new(AppState::default()));
         let controller = Controller::new(state.clone());
 
-        // Simular deadline ya vencido y el auricular sigue en Off
         {
             let mut st = state.lock().unwrap();
             st.noise_mode = NoiseMode::Anc;
@@ -586,7 +1033,6 @@ mod tests {
         assert!(st.pending_noise.is_none());
         drop(st);
 
-        // Si SET_DEVICE_INFO devuelve STATUS != 0, limpia pendiente y pide refresco inmediato
         {
             let mut st = state.lock().unwrap();
             st.pending_noise = Some((
@@ -606,7 +1052,6 @@ mod tests {
         let state = Arc::new(Mutex::new(AppState::default()));
         let controller = Controller::new(state.clone());
 
-        // Primera lectura de batería: establece línea base (no dispara transición aún)
         let b1 = Frame::notify(opcode::REPORT_STATUS, 0x01, vec![0x04, 0x00, 90, 90, 70]);
         assert!(
             !controller
@@ -614,7 +1059,6 @@ mod tests {
                 .physical_state_changed
         );
 
-        // Auricular derecho entra al estuche (bit 7 encendido) -> dispara refresco
         let b2 = Frame::notify(
             opcode::REPORT_STATUS,
             0x02,
@@ -627,7 +1071,6 @@ mod tests {
         );
         assert!(state.lock().unwrap().battery.right.charging);
 
-        // Mismo estado sin cambios -> no dispara refresco repetido
         let b3 = Frame::notify(
             opcode::REPORT_STATUS,
             0x03,
@@ -639,7 +1082,6 @@ mod tests {
                 .physical_state_changed
         );
 
-        // Cambio en 0x000C (wear) -> dispara refresco
         let w1 = Frame::notify(opcode::NOTIFY_CONFIG, 0x04, vec![0x03, 0x00, 0x0C, 0x0C]);
         assert!(
             !controller
@@ -651,6 +1093,43 @@ mod tests {
             controller
                 .apply_incoming_event(TransportEvent::FrameReceived(w2))
                 .physical_state_changed
+        );
+    }
+
+    #[test]
+    fn low_battery_alert_fires_once_until_recovery_or_charging() {
+        let state = Arc::new(Mutex::new(AppState::default()));
+        let controller = Controller::new(state);
+
+        let low1 = Frame::notify(opcode::REPORT_STATUS, 0x01, vec![0x04, 0x00, 18, 90, 70]);
+        let o1 = controller.apply_incoming_event(TransportEvent::FrameReceived(low1));
+        assert_eq!(o1.low_battery_alert.as_deref(), Some("Batería baja: Izq. 18%"));
+
+        // Repetida -> no spam
+        let low2 = Frame::notify(opcode::REPORT_STATUS, 0x02, vec![0x04, 0x00, 17, 90, 70]);
+        let o2 = controller.apply_incoming_event(TransportEvent::FrameReceived(low2));
+        assert!(o2.low_battery_alert.is_none());
+
+        // Entra a cargar -> resetea bandera
+        let ch = Frame::notify(
+            opcode::REPORT_STATUS,
+            0x03,
+            vec![0x04, 0x00, 0x80 | 17, 90, 70],
+        );
+        assert!(
+            controller
+                .apply_incoming_event(TransportEvent::FrameReceived(ch))
+                .low_battery_alert
+                .is_none()
+        );
+
+        let low3 = Frame::notify(opcode::REPORT_STATUS, 0x04, vec![0x04, 0x00, 16, 90, 70]);
+        assert_eq!(
+            controller
+                .apply_incoming_event(TransportEvent::FrameReceived(low3))
+                .low_battery_alert
+                .as_deref(),
+            Some("Batería baja: Izq. 16%")
         );
     }
 }

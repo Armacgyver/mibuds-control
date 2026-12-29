@@ -434,10 +434,25 @@ mod imp {
         Ok(Vec::new())
     }
 
+    fn is_peer_still_connected(mac_u64: u64) -> bool {
+        match list_connected_classic_devices() {
+            Ok(devices) => devices.iter().any(|d| d.mac_u64 == mac_u64 && d.connected),
+            // Si la API temporalmente falla, no forzar desconexión por un error transitorio
+            Err(_) => true,
+        }
+    }
+
+    pub fn has_connected_target_device(profile: &DeviceProfile) -> bool {
+        list_connected_classic_devices()
+            .map(|devices| devices.iter().any(|d| d.connected && profile.matches_name(&d.name)))
+            .unwrap_or(false)
+    }
+
     pub struct RfcommTransport {
         profile: DeviceProfile,
         connected: Arc<AtomicBool>,
         socket_handle: Arc<Mutex<Option<usize>>>,
+        peer_mac: Arc<Mutex<Option<u64>>>,
         tx: broadcast::Sender<TransportEvent>,
         label: String,
     }
@@ -449,6 +464,7 @@ mod imp {
                 profile,
                 connected: Arc::new(AtomicBool::new(false)),
                 socket_handle: Arc::new(Mutex::new(None)),
+                peer_mac: Arc::new(Mutex::new(None)),
                 tx,
                 label: "Bluetooth Classic (RFCOMM)".to_string(),
             }
@@ -559,8 +575,17 @@ mod imp {
                 .await
                 .map_err(|e| TransportError::Io(e.to_string()))??;
 
+            // Cerrar cualquier socket anterior antes de asignar el nuevo.
+            if let Some(old_raw) = self.socket_handle.lock().unwrap().take() {
+                let old_s = SOCKET(old_raw);
+                if old_s != INVALID_SOCKET {
+                    let _ = unsafe { closesocket(old_s) };
+                }
+            }
+
             self.label = format!("RFCOMM ch {used_channel}");
             *self.socket_handle.lock().unwrap() = Some(sock.0);
+            *self.peer_mac.lock().unwrap() = Some(mac_u64);
             self.connected.store(true, Ordering::SeqCst);
 
             let _ = self.tx.send(TransportEvent::Connected {
@@ -571,6 +596,7 @@ mod imp {
             let tx_clone = self.tx.clone();
             let connected_clone = self.connected.clone();
             let sock_handle = self.socket_handle.clone();
+            let peer_mac_thread = self.peer_mac.clone();
             let sock_raw = sock.0;
 
             let maybe_ack = |frame: &Frame| {
@@ -613,9 +639,13 @@ mod imp {
                     }
                 }
                 let mut buf = [0u8; 512];
+                let mut idle_timeouts: u32 = 0;
+                let mut disconnect_reason = "Conexión RFCOMM cerrada";
+
                 while connected_clone.load(Ordering::SeqCst) {
                     let n = unsafe { recv(s, &mut buf, SEND_RECV_FLAGS(0)) };
                     if n > 0 {
+                        idle_timeouts = 0;
                         for frame in decoder.push(&buf[..n as usize]) {
                             send_ack(&frame);
                             let _ = tx_clone.send(TransportEvent::FrameReceived(frame));
@@ -623,6 +653,15 @@ mod imp {
                     } else if n < 0 {
                         let err = unsafe { WSAGetLastError().0 };
                         if err == WSAETIMEDOUT {
+                            idle_timeouts = idle_timeouts.saturating_add(1);
+                            // Cada ~2 s (8 * 250 ms) confirmar con Windows si siguen conectados.
+                            if idle_timeouts >= 8 {
+                                idle_timeouts = 0;
+                                if !is_peer_still_connected(mac_u64) {
+                                    disconnect_reason = "Audífonos desconectados de Windows";
+                                    break;
+                                }
+                            }
                             continue;
                         }
                         break;
@@ -630,10 +669,24 @@ mod imp {
                         break;
                     }
                 }
-                if connected_clone.swap(false, Ordering::SeqCst) {
-                    let _ = tx_clone.send(TransportEvent::Disconnected {
-                        reason: "Conexión RFCOMM cerrada".into(),
-                    });
+
+                let mut owns_current_socket = false;
+                if let Ok(mut guard) = sock_handle_thread.lock() {
+                    if *guard == Some(sock_raw) {
+                        guard.take();
+                        owns_current_socket = true;
+                        let _ = unsafe { closesocket(SOCKET(sock_raw)) };
+                    }
+                }
+                if owns_current_socket {
+                    if let Ok(mut pm) = peer_mac_thread.lock() {
+                        *pm = None;
+                    }
+                    if connected_clone.swap(false, Ordering::SeqCst) {
+                        let _ = tx_clone.send(TransportEvent::Disconnected {
+                            reason: disconnect_reason.into(),
+                        });
+                    }
                 }
             });
 
@@ -642,6 +695,7 @@ mod imp {
 
         async fn disconnect(&mut self) -> Result<(), TransportError> {
             self.connected.store(false, Ordering::SeqCst);
+            *self.peer_mac.lock().unwrap() = None;
             if let Some(raw) = self.socket_handle.lock().unwrap().take() {
                 let s = SOCKET(raw);
                 if s != INVALID_SOCKET {
@@ -659,9 +713,32 @@ mod imp {
                 return Err(TransportError::NotConnected);
             }
             let bytes = frame.encode()?;
-            let guard = self.socket_handle.lock().unwrap();
-            let raw = (*guard).ok_or(TransportError::NotConnected)?;
-            send_all(SOCKET(raw), &bytes)
+            let raw = {
+                let guard = self.socket_handle.lock().unwrap();
+                (*guard).ok_or(TransportError::NotConnected)?
+            };
+            if let Err(e) = send_all(SOCKET(raw), &bytes) {
+                // Limpiar socket inmediatamente para no dejar la interfaz pegada como conectada.
+                let mut closed_now = false;
+                {
+                    let mut guard = self.socket_handle.lock().unwrap();
+                    if *guard == Some(raw) {
+                        guard.take();
+                        closed_now = true;
+                        let _ = unsafe { closesocket(SOCKET(raw)) };
+                    }
+                }
+                if closed_now {
+                    *self.peer_mac.lock().unwrap() = None;
+                    if self.connected.swap(false, Ordering::SeqCst) {
+                        let _ = self.tx.send(TransportEvent::Disconnected {
+                            reason: "Conexión Bluetooth perdida".into(),
+                        });
+                    }
+                }
+                return Err(e);
+            }
+            Ok(())
         }
 
         fn subscribe(&self) -> broadcast::Receiver<TransportEvent> {
@@ -676,12 +753,17 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::{
-    list_connected_classic_devices, resolve_rfcomm_channels, resolve_rfcomm_channels_verbose,
-    RfcommTransport,
+    has_connected_target_device, list_connected_classic_devices, resolve_rfcomm_channels,
+    resolve_rfcomm_channels_verbose, RfcommTransport,
 };
 
 #[cfg(not(target_os = "windows"))]
 pub fn list_connected_classic_devices() -> Result<Vec<ClassicDevice>, crate::transport::TransportError>
 {
     Ok(Vec::new())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn has_connected_target_device(_profile: &crate::protocol::profile::DeviceProfile) -> bool {
+    false
 }

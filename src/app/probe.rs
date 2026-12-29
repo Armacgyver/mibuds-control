@@ -2,12 +2,13 @@
 //! conectados, canales SDP/RFCOMM (`0xFD2D`, XiaoAI, SPP) y respuestas en vivo.
 
 use crate::protocol::commands::{
-    build_get_device_info, build_get_noise_state, build_set_noise_mode, NoiseMode,
+    build_get_config, build_get_device_info, build_get_noise_state, build_get_sound_scene,
+    build_get_spatial_state, build_set_noise_mode, ConfigCode, NoiseMode,
 };
 
 pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
-    println!("=== MiBuds Control v0.2.3 · Modo Diagnóstico (--probe) ===");
-    println!("Perfil objetivo : Redmi Buds 6 Pro");
+    println!("=== MiBuds Control v0.3.0 · Modo Diagnóstico (--probe) ===");
+    println!("Perfil objetivo : Redmi Buds 6 Pro (miwear.headphone.o76gl / M2430E1)");
     println!(
         "Trama GET_INFO  : {}",
         build_get_device_info(0x00).to_hex()
@@ -30,7 +31,7 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
     );
 
     if demo {
-        use crate::protocol::commands::{parse_config_snapshot, parse_device_info_tlv, opcode};
+        use crate::protocol::commands::{opcode, parse_config_snapshot, parse_device_info_tlv};
         use crate::transport::mock::MockTransport;
         use crate::transport::{EarbudTransport, TransportEvent};
 
@@ -41,6 +42,20 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
         println!("Conectado a: {name}");
         let _ = t.send_frame(&build_get_device_info(0x10)).await;
         let _ = t.send_frame(&build_get_noise_state(0x11)).await;
+        let _ = t
+            .send_frame(&build_get_config(0x12, ConfigCode::EarbudPosition))
+            .await;
+        let _ = t
+            .send_frame(&build_get_config(0x13, ConfigCode::EqPreset))
+            .await;
+        let _ = t.send_frame(&build_get_spatial_state(0x14)).await;
+        let _ = t.send_frame(&build_get_sound_scene(0x15)).await;
+        let _ = t
+            .send_frame(&build_get_config(0x16, ConfigCode::LowLatency))
+            .await;
+        let _ = t
+            .send_frame(&build_get_config(0x17, ConfigCode::Gestures))
+            .await;
 
         while let Ok(ev) = rx.try_recv() {
             if let TransportEvent::FrameReceived(f) = ev {
@@ -52,11 +67,15 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
                         parse_config_snapshot(&f.payload)
                     );
                 } else {
+                    let info = parse_device_info_tlv(f.opcode, &f.payload);
                     println!(
-                        "  RX op=0x{:02X} {} -> {:?}",
+                        "  RX op=0x{:02X} {} -> name={:?} fw={:?} hw={:?} bat={:?}",
                         f.opcode,
                         f.to_hex(),
-                        parse_device_info_tlv(f.opcode, &f.payload)
+                        info.name,
+                        info.firmware,
+                        info.hardware,
+                        info.battery
                     );
                 }
             }
@@ -69,6 +88,7 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
         use std::time::Duration;
         use crate::protocol::commands::{
             build_get_wear_state, opcode, parse_config_snapshot, parse_device_info_tlv,
+            parse_run_info_tlv,
         };
         use crate::protocol::profile::{
             DeviceProfile, RFCOMM_SERVICE_UUID, STANDARD_SPP_UUID, XIAOAI_SPP_UUID,
@@ -111,11 +131,26 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
         match transport.connect().await {
             Ok(name) => {
                 println!("    Conectado y autenticado con: {name}");
-                let _ = transport.send_frame(&build_get_device_info(0x10)).await;
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                let _ = transport.send_frame(&build_get_noise_state(0x11)).await;
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                let _ = transport.send_frame(&build_get_wear_state(0x12)).await;
+                let probes = [
+                    build_get_device_info(0x10),
+                    build_get_noise_state(0x11),
+                    build_get_wear_state(0x12),
+                    build_get_config(0x13, ConfigCode::AdaptiveAnc),
+                    build_get_config(0x14, ConfigCode::WearDetection),
+                    build_get_config(0x15, ConfigCode::DualConnection),
+                    build_get_config(0x16, ConfigCode::AutoAnswer),
+                    build_get_config(0x17, ConfigCode::EqPreset),
+                    build_get_config(0x18, ConfigCode::AdaptiveAudio),
+                    build_get_config(0x19, ConfigCode::LowLatency),
+                    build_get_spatial_state(0x1A),
+                    build_get_sound_scene(0x1B),
+                    build_get_config(0x1C, ConfigCode::Gestures),
+                    build_get_config(0x1D, ConfigCode::LongPressCycle),
+                ];
+                for frame in probes {
+                    let _ = transport.send_frame(&frame).await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
 
                 let sleep = tokio::time::sleep(Duration::from_secs(3));
                 tokio::pin!(sleep);
@@ -132,10 +167,21 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
                                     f.seq,
                                     f.to_hex()
                                 );
-                                if f.opcode == opcode::GET_DEVICE_INFO || f.opcode == opcode::REPORT_STATUS {
-                                    print!(" -> {:?}", parse_device_info_tlv(f.opcode, &f.payload));
-                                } else if f.opcode == opcode::GET_CONFIG || f.opcode == opcode::NOTIFY_CONFIG {
-                                    print!(" -> {:?}", parse_config_snapshot(&f.payload));
+                                match f.opcode {
+                                    opcode::GET_DEVICE_INFO | opcode::REPORT_STATUS => {
+                                        let info = parse_device_info_tlv(f.opcode, &f.payload);
+                                        print!(
+                                            " -> name={:?} fw={:?} hw={:?} bat={:?}",
+                                            info.name, info.firmware, info.hardware, info.battery
+                                        );
+                                    }
+                                    opcode::GET_DEVICE_RUN_INFO => {
+                                        print!(" -> {:?}", parse_run_info_tlv(&f.payload));
+                                    }
+                                    opcode::GET_CONFIG | opcode::NOTIFY_CONFIG => {
+                                        print!(" -> {:?}", parse_config_snapshot(&f.payload));
+                                    }
+                                    _ => {}
                                 }
                                 println!();
                             }

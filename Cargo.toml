@@ -1,6 +1,6 @@
 [package]
 name = "mibuds-control"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2021"
 description = "Control minimalista estilo Xiaomi Earbuds para Redmi Buds 6 Pro en Windows 10/11 (bandeja del sistema + atajos globales de rotación ANC/Transparencia/Off)"
 license = "MIT"

@@ -8,14 +8,16 @@ pub enum TrayAction {
     SetAnc,
     SetTransparency,
     SetOff,
+    Connect,
     ShowWindow,
+    TrayLeftClick,
     Quit,
 }
 
-/// Genera un icono circular minimalista de 32×32 RGBA según el modo activo:
+/// Genera un icono circular minimalista de 32x32 RGBA según el modo activo:
 /// - ANC: azul Xiaomi (`#1677FF`)
 /// - Transparencia: verde menta (`#10B981`)
-/// - Desactivado: gris neutro (`#6B7280`)
+/// - Desactivado / desconectado: gris neutro (`#6B7280` / `#64748B`)
 pub fn generate_mode_icon_rgba(mode: NoiseMode, connected: bool) -> (Vec<u8>, u32, u32) {
     const SIZE: u32 = 32;
     let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
@@ -61,7 +63,9 @@ pub fn generate_mode_icon_rgba(mode: NoiseMode, connected: bool) -> (Vec<u8>, u3
 #[cfg(any(target_os = "windows", feature = "desktop"))]
 pub mod platform {
     use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+    use tray_icon::{
+        Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    };
 
     use super::{generate_mode_icon_rgba, TrayAction};
     use crate::protocol::commands::NoiseMode;
@@ -72,6 +76,7 @@ pub mod platform {
         id_anc: String,
         id_transp: String,
         id_off: String,
+        id_connect: String,
         id_open: String,
         id_quit: String,
     }
@@ -83,6 +88,7 @@ pub mod platform {
             let item_anc = MenuItem::new("Cancelación (ANC)", true, None);
             let item_transp = MenuItem::new("Transparencia", true, None);
             let item_off = MenuItem::new("Desactivado", true, None);
+            let item_connect = MenuItem::new("Conectar / Reconectar", true, None);
             let item_open = MenuItem::new("Abrir panel", true, None);
             let item_quit = MenuItem::new("Salir", true, None);
 
@@ -92,6 +98,7 @@ pub mod platform {
             menu.append(&item_transp)?;
             menu.append(&item_off)?;
             menu.append(&PredefinedMenuItem::separator())?;
+            menu.append(&item_connect)?;
             menu.append(&item_open)?;
             menu.append(&item_quit)?;
 
@@ -109,6 +116,7 @@ pub mod platform {
                 id_anc: item_anc.id().0.clone(),
                 id_transp: item_transp.id().0.clone(),
                 id_off: item_off.id().0.clone(),
+                id_connect: item_connect.id().0.clone(),
                 id_open: item_open.id().0.clone(),
                 id_quit: item_quit.id().0.clone(),
             })
@@ -133,12 +141,26 @@ pub mod platform {
                     return Some(TrayAction::SetTransparency);
                 } else if id == &self.id_off {
                     return Some(TrayAction::SetOff);
+                } else if id == &self.id_connect {
+                    return Some(TrayAction::Connect);
                 } else if id == &self.id_open {
                     return Some(TrayAction::ShowWindow);
                 } else if id == &self.id_quit {
                     return Some(TrayAction::Quit);
                 }
             }
+
+            while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = ev
+                {
+                    return Some(TrayAction::TrayLeftClick);
+                }
+            }
+
             None
         }
     }
@@ -166,14 +188,18 @@ pub mod platform {
 
 /// Muestra una notificación toast nativa en Windows (no-op en otros SO).
 #[cfg(target_os = "windows")]
-pub fn notify_mode_change(mode: NoiseMode) {
+pub fn notify_text(title: &str, body: &str) {
     let _ = tauri_winrt_notification::Toast::new(tauri_winrt_notification::Toast::POWERSHELL_APP_ID)
-        .title("Redmi Buds 6 Pro")
-        .text1(&format!("Modo: {}", mode.label_es()))
+        .title(title)
+        .text1(body)
         .show();
 }
 
 #[cfg(not(target_os = "windows"))]
+pub fn notify_text(title: &str, body: &str) {
+    tracing::info!("Notificación [{title}]: {body}");
+}
+
 pub fn notify_mode_change(mode: NoiseMode) {
-    tracing::info!("Notificación (modo): {}", mode.label_es());
+    notify_text("Redmi Buds 6 Pro", &format!("Modo: {}", mode.label_es()));
 }
