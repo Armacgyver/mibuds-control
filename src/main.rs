@@ -1,0 +1,125 @@
+use std::sync::{Arc, Mutex};
+
+use clap::Parser;
+use tokio::sync::mpsc;
+use tracing_subscriber::EnvFilter;
+
+use mibuds_control::app::config::AppConfig;
+use mibuds_control::app::probe::run_probe;
+use mibuds_control::app::state::{AppCommand, AppState, Controller};
+use mibuds_control::transport::mock::MockTransport;
+use mibuds_control::transport::EarbudTransport;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "mibuds-control",
+    about = "Control minimalista estilo Xiaomi Earbuds para Redmi Buds 6 Pro en Windows 10/11"
+)]
+struct Cli {
+    /// Ejecuta con audífonos simulados (sin Bluetooth real).
+    #[arg(long)]
+    demo: bool,
+
+    /// Ejecuta diagnóstico BLE / tramas hexadecimales y sale.
+    #[arg(long)]
+    probe: bool,
+
+    /// Inicia minimizado en la bandeja del sistema.
+    #[arg(long)]
+    minimized: bool,
+}
+
+fn build_transport(demo: bool) -> Box<dyn EarbudTransport> {
+    if demo {
+        return Box::new(MockTransport::new());
+    }
+    #[cfg(any(target_os = "windows", feature = "ble"))]
+    {
+        use mibuds_control::protocol::profile::DeviceProfile;
+        use mibuds_control::transport::ble::BleTransport;
+        Box::new(BleTransport::new(DeviceProfile::redmi_buds_6_pro()))
+    }
+    #[cfg(not(any(target_os = "windows", feature = "ble")))]
+    {
+        tracing::warn!(
+            "BLE no habilitado en este entorno Linux; iniciando en modo simulación (--demo)."
+        );
+        Box::new(MockTransport::new())
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
+        .init();
+
+    let cli = Cli::parse();
+    let rt = tokio::runtime::Runtime::new()?;
+
+    if cli.probe {
+        return rt.block_on(run_probe(cli.demo));
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(unused_variables))]
+    let config = AppConfig::load();
+    let state = Arc::new(Mutex::new(AppState {
+        is_demo: cli.demo,
+        ..AppState::default()
+    }));
+    let controller = Arc::new(Controller::new(state.clone()));
+    #[cfg_attr(not(feature = "gui"), allow(unused_variables))]
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<AppCommand>();
+
+    // Hilo de fondo para Bluetooth y recepción de notificaciones
+    let ctrl_bg = controller.clone();
+    let demo_mode = cli.demo;
+    rt.spawn(async move {
+        let mut transport = build_transport(demo_mode);
+        let mut events = transport.subscribe();
+
+        let ctrl_ev = ctrl_bg.clone();
+        tokio::spawn(async move {
+            while let Ok(ev) = events.recv().await {
+                ctrl_ev.apply_incoming_event(ev);
+            }
+        });
+
+        // Intento de conexión inicial automático
+        ctrl_bg.execute(transport.as_mut(), AppCommand::Connect).await;
+
+        while let Some(cmd) = cmd_rx.recv().await {
+            ctrl_bg.execute(transport.as_mut(), cmd).await;
+        }
+    });
+
+    #[cfg(feature = "gui")]
+    {
+        use eframe::egui::Vec2;
+        use mibuds_control::app::ui::MiBudsApp;
+
+        let viewport = eframe::egui::ViewportBuilder::default()
+            .with_title("MiBuds Control · Redmi Buds 6 Pro")
+            .with_inner_size(Vec2::new(360.0, 560.0))
+            .with_min_inner_size(Vec2::new(330.0, 480.0))
+            .with_visible(!cli.minimized && !config.start_minimized);
+
+        let options = eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        };
+
+        eframe::run_native(
+            "MiBuds Control",
+            options,
+            Box::new(move |cc| Ok(Box::new(MiBudsApp::new(cc, state, config, cmd_tx)))),
+        )
+        .map_err(|e| anyhow::anyhow!("Error en interfaz gráfica: {e}"))?;
+    }
+
+    #[cfg(not(feature = "gui"))]
+    {
+        println!("MiBuds Control iniciado sin GUI. Usa --probe --demo para verificar tramas.");
+    }
+
+    Ok(())
+}
