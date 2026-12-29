@@ -88,8 +88,10 @@ fn main() -> anyhow::Result<()> {
     // Hilo de fondo para Bluetooth y recepción de notificaciones
     let ctrl_bg = controller.clone();
     let state_bg = state.clone();
+    let state_verify = state.clone();
     let cmd_tx_ev = cmd_tx.clone();
     let cmd_tx_poll = cmd_tx.clone();
+    let cmd_tx_verify = cmd_tx.clone();
     let demo_mode = cli.demo;
     rt.spawn(async move {
         let mut transport = build_transport(demo_mode);
@@ -98,7 +100,10 @@ fn main() -> anyhow::Result<()> {
         let ctrl_ev = ctrl_bg.clone();
         tokio::spawn(async move {
             while let Ok(ev) = events.recv().await {
-                if ctrl_ev.apply_incoming_event(ev) {
+                let outcome = ctrl_ev.apply_incoming_event(ev);
+                if outcome.noise_write_rejected {
+                    let _ = cmd_tx_ev.send(AppCommand::RefreshNoise);
+                } else if outcome.physical_state_changed {
                     let tx_refresh = cmd_tx_ev.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
@@ -126,7 +131,23 @@ fn main() -> anyhow::Result<()> {
         ctrl_bg.execute(transport.as_mut(), AppCommand::Connect).await;
 
         while let Some(cmd) = cmd_rx.recv().await {
-            ctrl_bg.execute(transport.as_mut(), cmd).await;
+            if let Some(epoch) = ctrl_bg.execute(transport.as_mut(), cmd).await {
+                // Verificar el modo real sin bloquear el canal de comandos:
+                // primer chequeo a los 850 ms (tras la transición/tono del firmware) y uno final
+                // a los 1950 ms (ya vencida la ventana de 1800 ms por si el audífono rechazó el cambio).
+                let tx_v = cmd_tx_verify.clone();
+                let st_v = state_verify.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+                    if st_v.lock().unwrap().is_pending_epoch(epoch) {
+                        let _ = tx_v.send(AppCommand::VerifyNoise(epoch));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                    if st_v.lock().unwrap().is_pending_epoch(epoch) {
+                        let _ = tx_v.send(AppCommand::VerifyNoise(epoch));
+                    }
+                });
+            }
         }
     });
 
