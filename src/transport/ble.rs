@@ -134,7 +134,7 @@ impl EarbudTransport for BleTransport {
             .await
             .map_err(|e| TransportError::Io(e.to_string()))?;
 
-        let mut notifications = peripheral
+        let notifications = peripheral
             .notifications()
             .await
             .map_err(|e| TransportError::Io(e.to_string()))?;
