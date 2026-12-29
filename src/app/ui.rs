@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use crate::app::config::{apply_start_with_windows, AppConfig};
 use crate::app::hotkeys::platform::HotkeyManager;
 use crate::app::hotkeys::HotkeyAction;
+use crate::app::icon::{APP_ICON_RGBA, APP_ICON_SIZE};
 use crate::app::state::{AppCommand, AppState, SharedState};
 use crate::app::tray::platform::SystemTray;
 use crate::app::tray::{notify_mode_change, TrayAction};
@@ -49,6 +50,7 @@ pub struct MiBudsApp {
     low_battery_alerts: Arc<AtomicBool>,
     tray: Option<SystemTray>,
     hotkeys: Option<HotkeyManager>,
+    app_icon_tex: egui::TextureHandle,
     show_settings: bool,
     quitting: bool,
     is_expanded: bool,
@@ -69,6 +71,14 @@ impl MiBudsApp {
     ) -> Self {
         Self::apply_minimal_style(&cc.egui_ctx);
 
+        let icon_image = egui::ColorImage::from_rgba_unmultiplied(
+            [APP_ICON_SIZE as usize, APP_ICON_SIZE as usize],
+            APP_ICON_RGBA,
+        );
+        let app_icon_tex =
+            cc.egui_ctx
+                .load_texture("mibuds-app-icon", icon_image, egui::TextureOptions::LINEAR);
+
         let (initial_mode, initial_known, initial_connected, initial_battery) = {
             let st = state.lock().unwrap();
             (st.noise_mode, st.noise_mode_known, st.connected, st.battery)
@@ -84,6 +94,7 @@ impl MiBudsApp {
             low_battery_alerts,
             tray,
             hotkeys,
+            app_icon_tex,
             show_settings: false,
             quitting: false,
             is_expanded: false,
@@ -1264,7 +1275,7 @@ impl MiBudsApp {
             ui.horizontal(|ui| {
                 if ui.button("Copiar diagnóstico").clicked() {
                     let report = format!(
-                        "MiBuds Control v0.3.1\nDispositivo: {} (M2430E1)\nConectado: {}\nEstado: {}\nFirmware: {}\nHardware: {}\nTransporte: {}\nBatería: I={} D={} E={}\nModo: {:?} (known={})\nANC raw: {}\nTX: {}\nRX: {}\n",
+                        "MiBuds Control v0.3.2\nDispositivo: {} (M2430E1)\nConectado: {}\nEstado: {}\nFirmware: {}\nHardware: {}\nTransporte: {}\nBatería: I={} D={} E={}\nModo: {:?} (known={})\nANC raw: {}\nTX: {}\nRX: {}\n",
                         snapshot.device_name,
                         snapshot.connected,
                         snapshot.status_message,
@@ -1359,6 +1370,11 @@ impl MiBudsApp {
             .show(ui, |ui| {
                 // Cabecera minimalista
                 ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Image::new(&self.app_icon_tex)
+                            .fit_to_exact_size(Vec2::splat(24.0)),
+                    );
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new(&snapshot.device_name)
                             .font(FontId::proportional(19.0))
@@ -1442,6 +1458,11 @@ impl MiBudsApp {
             .show(ui, |ui| {
                 // Cabecera expandida con chips de metadatos
                 ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Image::new(&self.app_icon_tex)
+                            .fit_to_exact_size(Vec2::splat(30.0)),
+                    );
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(&snapshot.device_name)
                             .font(FontId::proportional(24.0))

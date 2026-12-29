@@ -223,6 +223,7 @@ fn main() -> anyhow::Result<()> {
 
         let viewport = eframe::egui::ViewportBuilder::default()
             .with_title("MiBuds Control · Redmi Buds 6 Pro")
+            .with_icon(Arc::new(mibuds_control::app::icon::window_icon_data()))
             .with_inner_size(Vec2::new(370.0, 590.0))
             .with_min_inner_size(Vec2::new(340.0, 500.0))
             .with_resizable(true)

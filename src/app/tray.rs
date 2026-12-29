@@ -14,50 +14,76 @@ pub enum TrayAction {
     Quit,
 }
 
-/// Genera un icono circular minimalista de 32x32 RGBA según el modo activo:
+/// Mezcla un color RGBA opaco sobre un píxel RGBA sin premultiplicar.
+fn blend_over(pixels: &mut [u8], idx: usize, sr: f32, sg: f32, sb: f32, sa: f32) {
+    if sa <= 0.0 {
+        return;
+    }
+    let dr = pixels[idx] as f32;
+    let dg = pixels[idx + 1] as f32;
+    let db = pixels[idx + 2] as f32;
+    let da = pixels[idx + 3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 1e-6 {
+        return;
+    }
+    pixels[idx] = ((sr * sa + dr * da * (1.0 - sa)) / out_a).clamp(0.0, 255.0).round() as u8;
+    pixels[idx + 1] = ((sg * sa + dg * da * (1.0 - sa)) / out_a).clamp(0.0, 255.0).round() as u8;
+    pixels[idx + 2] = ((sb * sa + db * da * (1.0 - sa)) / out_a).clamp(0.0, 255.0).round() as u8;
+    pixels[idx + 3] = (out_a * 255.0).clamp(0.0, 255.0).round() as u8;
+}
+
+/// Genera un icono de 32x32 RGBA estilo Xiaomi Earbuds con punto indicador de estado:
 /// - ANC: azul Xiaomi (`#1677FF`)
-/// - Transparencia: verde menta (`#10B981`)
-/// - Desactivado / desconectado: gris neutro (`#6B7280` / `#64748B`)
+/// - Transparencia: verde menta (`#22C58E`)
+/// - Desactivado: gris pizarra claro (`#94A3B8`)
+/// - Desconectado: base atenuada y punto gris oscuro (`#64748B`)
 pub fn generate_mode_icon_rgba(mode: NoiseMode, connected: bool) -> (Vec<u8>, u32, u32) {
-    const SIZE: u32 = 32;
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    use crate::app::icon::{TRAY_BASE_RGBA, TRAY_ICON_SIZE};
+
+    let size = TRAY_ICON_SIZE;
+    let mut pixels = TRAY_BASE_RGBA.to_vec();
+
+    if !connected {
+        for px in pixels.chunks_exact_mut(4) {
+            px[0] = (px[0] as f32 * 0.58).round() as u8;
+            px[1] = (px[1] as f32 * 0.58).round() as u8;
+            px[2] = (px[2] as f32 * 0.58).round() as u8;
+        }
+    }
 
     let (r, g, b) = if !connected {
-        (100, 116, 139)
+        (100.0_f32, 116.0_f32, 139.0_f32)
     } else {
         match mode {
-            NoiseMode::Anc => (22, 119, 255),
-            NoiseMode::Transparency => (16, 185, 129),
-            NoiseMode::Off => (107, 114, 128),
+            NoiseMode::Anc => (22.0, 119.0, 255.0),
+            NoiseMode::Transparency => (34.0, 197.0, 142.0),
+            NoiseMode::Off => (148.0, 163.0, 184.0),
         }
     };
 
-    let center = (SIZE as f32) / 2.0;
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 + 0.5 - center;
-            let dy = y as f32 + 0.5 - center;
+    // Punto en el bolsillo inferior derecho (no tapa la silueta blanca de los audífonos)
+    let cx = 24.5_f32;
+    let cy = 24.5_f32;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
             let dist = (dx * dx + dy * dy).sqrt();
-            let idx = ((y * SIZE + x) * 4) as usize;
+            let idx = ((y * size + x) * 4) as usize;
 
-            if dist <= 13.5 {
-                // Anillo blanco central minimalista
-                if (4.5..=7.5).contains(&dist) {
-                    pixels[idx] = 255;
-                    pixels[idx + 1] = 255;
-                    pixels[idx + 2] = 255;
-                    pixels[idx + 3] = 255;
-                } else {
-                    pixels[idx] = r;
-                    pixels[idx + 1] = g;
-                    pixels[idx + 2] = b;
-                    pixels[idx + 3] = 255;
-                }
+            if dist <= 6.6 {
+                let halo_a = ((6.6 - dist) / 0.8).clamp(0.0, 1.0);
+                blend_over(&mut pixels, idx, 10.0, 12.0, 16.0, halo_a);
+            }
+            if dist <= 4.8 {
+                let dot_a = ((4.8 - dist) / 0.8).clamp(0.0, 1.0);
+                blend_over(&mut pixels, idx, r, g, b, dot_a);
             }
         }
     }
 
-    (pixels, SIZE, SIZE)
+    (pixels, size, size)
 }
 
 #[cfg(any(target_os = "windows", feature = "desktop"))]
@@ -202,4 +228,32 @@ pub fn notify_text(title: &str, body: &str) {
 
 pub fn notify_mode_change(mode: NoiseMode) {
     notify_text("Redmi Buds 6 Pro", &format!("Modo: {}", mode.label_es()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_icons_are_32x32_and_distinct_per_state() {
+        let (anc, aw, ah) = generate_mode_icon_rgba(NoiseMode::Anc, true);
+        let (transp, tw, th) = generate_mode_icon_rgba(NoiseMode::Transparency, true);
+        let (off, ow, oh) = generate_mode_icon_rgba(NoiseMode::Off, true);
+        let (disc, dw, dh) = generate_mode_icon_rgba(NoiseMode::Anc, false);
+
+        for (buf, w, h) in [
+            (&anc, aw, ah),
+            (&transp, tw, th),
+            (&off, ow, oh),
+            (&disc, dw, dh),
+        ] {
+            assert_eq!((w, h), (32, 32));
+            assert_eq!(buf.len(), 32 * 32 * 4);
+        }
+
+        assert_ne!(anc, transp);
+        assert_ne!(anc, off);
+        assert_ne!(transp, off);
+        assert_ne!(anc, disc);
+    }
 }
