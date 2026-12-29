@@ -1,9 +1,22 @@
-//! Respaldo RFCOMM clásico (`AF_BTH` / canal 28 / UUID `0xFD2D`) para Windows.
+//! Transporte Bluetooth Classic RFCOMM + Winsock2 SDP nativo para Windows 10/11.
 //!
-//! La mayoría de modelos recientes como Redmi Buds 6 Pro priorizan BLE GATT (`0xAF00`).
-//! Este módulo expone las constantes y el punto de extensión para sockets RFCOMM en Windows.
+//! En Windows, unos Redmi Buds 6 Pro ya emparejados se conectan por Bluetooth Classic
+//! (A2DP + RFCOMM/SDP) y normalmente dejan de emitir balizas BLE. Este módulo:
+//! 1. Enumera dispositivos Classic actualmente conectados con `BluetoothFindFirstDevice`.
+//! 2. Resuelve el canal RFCOMM vía SDP (`WSALookupServiceBeginW` / `WSALookupServiceNextW`)
+//!    probando los UUIDs en orden: MIUI (`0xFD2D`), XiaoAI (`0x1101-8584`), SPP estándar (`0x1101`).
+//! 3. Ejecuta la autenticación mutua SAFER+ (`CommandAuth` o `RawAuth`).
+//! 4. Mantiene un hilo lector dedicado con `StreamDecoder` y emite eventos `FrameReceived`.
 
 use crate::protocol::profile::{RFCOMM_FALLBACK_CHANNEL, RFCOMM_SERVICE_UUID};
+
+#[derive(Debug, Clone)]
+pub struct ClassicDevice {
+    pub name: String,
+    pub mac_u64: u64,
+    pub mac_str: String,
+    pub connected: bool,
+}
 
 pub struct RfcommConfig {
     pub service_uuid: &'static str,
@@ -17,4 +30,599 @@ impl Default for RfcommConfig {
             channel: RFCOMM_FALLBACK_CHANNEL,
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use std::mem::size_of;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+    use rand::RngCore;
+    use tokio::sync::broadcast;
+    use tracing::{info, warn};
+    use uuid::Uuid;
+    use windows::core::{GUID, PWSTR};
+    use windows::Win32::Devices::Bluetooth::{
+        BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
+        BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BTHPROTO_RFCOMM, SOCKADDR_BTH,
+    };
+    use windows::Win32::Foundation::{BOOL, HANDLE, WIN32_ERROR};
+    use windows::Win32::Networking::WinSock::{
+        closesocket, connect, recv, send, setsockopt, socket, WSAAddressToStringW,
+        WSAGetLastError, WSALookupServiceBeginW, WSALookupServiceEnd, WSALookupServiceNextW,
+        WSAStartup, CSADDR_INFO, INVALID_SOCKET, LUP_FLUSHCACHE, LUP_RETURN_ADDR, SEND_RECV_FLAGS,
+        SOCKADDR, SOCKET, SOCK_STREAM, SOL_SOCKET, SO_RCVTIMEO, SO_SNDTIMEO, WSADATA, WSAQUERYSETW,
+    };
+
+    use crate::protocol::auth::{AuthMode, CommandAuth, RawAuth};
+    use crate::protocol::frame::{Frame, StreamDecoder};
+    use crate::protocol::profile::{
+        DeviceProfile, RFCOMM_FALLBACK_CHANNEL, RFCOMM_SERVICE_UUID, STANDARD_SPP_UUID,
+        XIAOAI_SPP_UUID,
+    };
+    use crate::transport::{EarbudTransport, TransportError, TransportEvent};
+
+    use super::ClassicDevice;
+
+    const AF_BTH: i32 = 32;
+    const NS_BTH: u32 = 16;
+    const WSAEFAULT: i32 = 10014;
+    const WSAETIMEDOUT: i32 = 10060;
+    const WSASERVICE_NOT_FOUND: i32 = 10108;
+    const WSA_E_NO_MORE: i32 = 10110;
+    const WSAENOMORE: i32 = 10102;
+
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    const ERROR_NO_MORE_ITEMS: u32 = 259;
+    const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+
+    fn ensure_wsa_started() -> Result<(), TransportError> {
+        let mut data = WSADATA::default();
+        let rc = unsafe { WSAStartup(0x0202, &mut data) };
+        if rc != 0 {
+            return Err(TransportError::Io(format!("WSAStartup falló: {rc}")));
+        }
+        Ok(())
+    }
+
+    fn parse_guid(uuid_str: &str) -> Result<GUID, TransportError> {
+        let u = Uuid::parse_str(uuid_str)
+            .map_err(|e| TransportError::Io(format!("UUID inválido '{uuid_str}': {e}")))?;
+        let (d1, d2, d3, d4) = u.to_fields_le();
+        Ok(GUID::from_values(d1, d2, d3, *d4))
+    }
+
+    fn format_mac(addr: u64) -> String {
+        let masked = addr & 0xFFFF_FFFF_FFFF;
+        format!(
+            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+            (masked >> 40) & 0xFF,
+            (masked >> 32) & 0xFF,
+            (masked >> 24) & 0xFF,
+            (masked >> 16) & 0xFF,
+            (masked >> 8) & 0xFF,
+            masked & 0xFF
+        )
+    }
+
+    fn wide_to_string(buf: &[u16]) -> String {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    fn set_socket_timeout(sock: SOCKET, optname: i32, ms: u32) {
+        let bytes = ms.to_le_bytes();
+        let _ = unsafe { setsockopt(sock, SOL_SOCKET, optname, Some(&bytes)) };
+    }
+
+    fn send_all(sock: SOCKET, data: &[u8]) -> Result<(), TransportError> {
+        let mut sent = 0;
+        while sent < data.len() {
+            let n = unsafe { send(sock, &data[sent..], SEND_RECV_FLAGS(0)) };
+            if n <= 0 {
+                let err = unsafe { WSAGetLastError().0 };
+                return Err(TransportError::Io(format!("send() falló (WSA {err})")));
+            }
+            sent += n as usize;
+        }
+        Ok(())
+    }
+
+    /// Enumera únicamente los dispositivos Bluetooth Classic actualmente conectados.
+    pub fn list_connected_classic_devices() -> Result<Vec<ClassicDevice>, TransportError> {
+        let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+            dwSize: size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+            fReturnAuthenticated: BOOL(0),
+            fReturnRemembered: BOOL(0),
+            fReturnUnknown: BOOL(0),
+            fReturnConnected: BOOL(1),
+            fIssueInquiry: BOOL(0),
+            cTimeoutMultiplier: 0,
+            hRadio: HANDLE::default(),
+        };
+
+        let mut info = BLUETOOTH_DEVICE_INFO {
+            dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+
+        let handle = match unsafe { BluetoothFindFirstDevice(&params, &mut info) } {
+            Ok(h) => h,
+            Err(e) => {
+                let code = WIN32_ERROR::from_error(&e).map(|w| w.0).unwrap_or(0);
+                if matches!(
+                    code,
+                    ERROR_INVALID_HANDLE | ERROR_NO_MORE_ITEMS | ERROR_DEVICE_NOT_CONNECTED
+                ) {
+                    return Ok(Vec::new());
+                }
+                return Err(TransportError::AdapterUnavailable(format!(
+                    "BluetoothFindFirstDevice falló: {e}"
+                )));
+            }
+        };
+
+        let mut devices = Vec::new();
+        loop {
+            let mac_u64 = unsafe { info.Address.Anonymous.ullLong } & 0xFFFF_FFFF_FFFF;
+            if info.fConnected.as_bool() && mac_u64 != 0 {
+                let mac_str = format_mac(mac_u64);
+                if !devices.iter().any(|d: &ClassicDevice| d.mac_u64 == mac_u64) {
+                    devices.push(ClassicDevice {
+                        name: wide_to_string(&info.szName),
+                        mac_u64,
+                        mac_str,
+                        connected: true,
+                    });
+                }
+            }
+
+            info = BLUETOOTH_DEVICE_INFO {
+                dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+                ..Default::default()
+            };
+            if let Err(e) = unsafe { BluetoothFindNextDevice(handle, &mut info) } {
+                let code = WIN32_ERROR::from_error(&e).map(|w| w.0).unwrap_or(0);
+                if code != ERROR_NO_MORE_ITEMS && code != 0 {
+                    warn!("BluetoothFindNextDevice terminó con error: {e}");
+                }
+                break;
+            }
+        }
+
+        let _ = unsafe { BluetoothFindDeviceClose(handle) };
+        Ok(devices)
+    }
+
+    /// Resuelve los canales RFCOMM (1..=30) expuestos por un dispositivo vía SDP nativo.
+    pub fn resolve_rfcomm_channels(mac_u64: u64, uuid_str: &str) -> Vec<u8> {
+        if ensure_wsa_started().is_err() {
+            return Vec::new();
+        }
+        let Ok(mut guid) = parse_guid(uuid_str) else {
+            return Vec::new();
+        };
+
+        let peer = SOCKADDR_BTH {
+            addressFamily: AF_BTH as u16,
+            btAddr: mac_u64,
+            serviceClassId: GUID::zeroed(),
+            port: 0,
+        };
+
+        let mut context = vec![0u16; 128];
+        let mut ctx_len = context.len() as u32;
+        let rc = unsafe {
+            WSAAddressToStringW(
+                (&peer as *const SOCKADDR_BTH).cast::<SOCKADDR>(),
+                size_of::<SOCKADDR_BTH>() as u32,
+                None,
+                PWSTR(context.as_mut_ptr()),
+                &mut ctx_len,
+            )
+        };
+        if rc != 0 {
+            return Vec::new();
+        }
+
+        let query = WSAQUERYSETW {
+            dwSize: size_of::<WSAQUERYSETW>() as u32,
+            lpServiceClassId: &mut guid,
+            dwNameSpace: NS_BTH,
+            lpszContext: PWSTR(context.as_mut_ptr()),
+            ..Default::default()
+        };
+
+        let mut handle = HANDLE::default();
+        if unsafe { WSALookupServiceBeginW(&query, LUP_FLUSHCACHE, &mut handle) } != 0 {
+            let err = unsafe { WSAGetLastError().0 };
+            if !matches!(err, WSASERVICE_NOT_FOUND | WSA_E_NO_MORE | WSAENOMORE) {
+                warn!("WSALookupServiceBeginW({uuid_str}) falló: WSA {err}");
+            }
+            return Vec::new();
+        }
+
+        let mut channels = Vec::new();
+        let mut capacity: usize = 4096;
+
+        loop {
+            let mut raw_buf = vec![0u64; (capacity + 7) / 8];
+            let qs_ptr = raw_buf.as_mut_ptr().cast::<WSAQUERYSETW>();
+            unsafe {
+                (*qs_ptr).dwSize = size_of::<WSAQUERYSETW>() as u32;
+            }
+            let mut size = (raw_buf.len() * size_of::<u64>()) as u32;
+
+            let next_rc =
+                unsafe { WSALookupServiceNextW(handle, LUP_RETURN_ADDR, &mut size, Some(qs_ptr)) };
+            if next_rc != 0 {
+                let err = unsafe { WSAGetLastError().0 };
+                if err == WSAEFAULT && (size as usize) > capacity && (size as usize) <= 1_048_576 {
+                    capacity = size as usize;
+                    continue;
+                }
+                break;
+            }
+
+            let result = unsafe { &*qs_ptr };
+            if !result.lpcsaBuffer.is_null() && result.dwNumberOfCsAddrs > 0 {
+                let addrs = unsafe {
+                    std::slice::from_raw_parts(
+                        result.lpcsaBuffer.cast::<CSADDR_INFO>(),
+                        result.dwNumberOfCsAddrs as usize,
+                    )
+                };
+                for addr in addrs {
+                    if !addr.RemoteAddr.lpSockaddr.is_null()
+                        && (addr.RemoteAddr.iSockaddrLength as usize) >= size_of::<SOCKADDR_BTH>()
+                    {
+                        let bth = unsafe {
+                            std::ptr::read_unaligned(
+                                addr.RemoteAddr.lpSockaddr.cast::<SOCKADDR_BTH>(),
+                            )
+                        };
+                        let port = bth.port;
+                        if (1..=30).contains(&port) && !channels.contains(&(port as u8)) {
+                            channels.push(port as u8);
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = unsafe { WSALookupServiceEnd(handle) };
+        channels
+    }
+
+    fn run_command_auth(sock: SOCKET) -> Result<Vec<Frame>, TransportError> {
+        let mut challenge = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut challenge);
+
+        let mut auth = CommandAuth::new();
+        let initial = auth.start(challenge);
+        let initial_bytes = initial.encode()?;
+        send_all(sock, &initial_bytes)?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut next_retry = Instant::now() + Duration::from_millis(2500);
+        let mut decoder = StreamDecoder::new();
+        let mut buf = [0u8; 512];
+        let mut leftover_frames = Vec::new();
+
+        while !auth.is_authenticated() {
+            if Instant::now() >= deadline {
+                return Err(TransportError::Io(
+                    "Tiempo agotado en autenticación CommandAuth".into(),
+                ));
+            }
+            if Instant::now() >= next_retry {
+                let _ = send_all(sock, &initial_bytes);
+                next_retry = Instant::now() + Duration::from_millis(2500);
+            }
+
+            let n = unsafe { recv(sock, &mut buf, SEND_RECV_FLAGS(0)) };
+            if n < 0 {
+                let err = unsafe { WSAGetLastError().0 };
+                if err == WSAETIMEDOUT {
+                    continue;
+                }
+                return Err(TransportError::Io(format!(
+                    "recv() durante CommandAuth falló (WSA {err})"
+                )));
+            }
+            if n == 0 {
+                return Err(TransportError::Io(
+                    "Los audífonos cerraron el canal durante CommandAuth".into(),
+                ));
+            }
+
+            for frame in decoder.push(&buf[..n as usize]) {
+                if auth.is_authenticated() {
+                    leftover_frames.push(frame);
+                    continue;
+                }
+                let replies = auth.handle_frame(&frame).map_err(TransportError::Io)?;
+                for reply in replies {
+                    send_all(sock, &reply.encode()?)?;
+                }
+            }
+        }
+
+        Ok(leftover_frames)
+    }
+
+    fn run_raw_auth(sock: SOCKET) -> Result<Vec<u8>, TransportError> {
+        let mut challenge = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut challenge);
+
+        let mut auth = RawAuth::new();
+        let initial_bytes = auth.start(challenge);
+        send_all(sock, &initial_bytes)?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut next_retry = Instant::now() + Duration::from_millis(2500);
+        let mut buf = [0u8; 512];
+
+        while !auth.is_authenticated() {
+            if Instant::now() >= deadline {
+                return Err(TransportError::Io(
+                    "Tiempo agotado en autenticación RawAuth".into(),
+                ));
+            }
+            if Instant::now() >= next_retry {
+                let _ = send_all(sock, &initial_bytes);
+                next_retry = Instant::now() + Duration::from_millis(2500);
+            }
+
+            let n = unsafe { recv(sock, &mut buf, SEND_RECV_FLAGS(0)) };
+            if n < 0 {
+                let err = unsafe { WSAGetLastError().0 };
+                if err == WSAETIMEDOUT {
+                    continue;
+                }
+                return Err(TransportError::Io(format!(
+                    "recv() durante RawAuth falló (WSA {err})"
+                )));
+            }
+            if n == 0 {
+                return Err(TransportError::Io(
+                    "Los audífonos cerraron el canal durante RawAuth".into(),
+                ));
+            }
+
+            let (outbound, leftover) = auth.feed(&buf[..n as usize]).map_err(TransportError::Io)?;
+            for msg in outbound {
+                send_all(sock, &msg)?;
+            }
+            if auth.is_authenticated() {
+                return Ok(leftover);
+            }
+        }
+
+        Ok(Vec::new())
+    }
+
+    pub struct RfcommTransport {
+        profile: DeviceProfile,
+        connected: Arc<AtomicBool>,
+        socket_handle: Arc<Mutex<Option<usize>>>,
+        tx: broadcast::Sender<TransportEvent>,
+        label: String,
+    }
+
+    impl RfcommTransport {
+        pub fn new(profile: DeviceProfile) -> Self {
+            let (tx, _) = broadcast::channel(64);
+            Self {
+                profile,
+                connected: Arc::new(AtomicBool::new(false)),
+                socket_handle: Arc::new(Mutex::new(None)),
+                tx,
+                label: "Bluetooth Classic (RFCOMM)".to_string(),
+            }
+        }
+
+        fn open_and_auth(
+            mac_u64: u64,
+            channel: u8,
+            auth_mode: AuthMode,
+        ) -> Result<(SOCKET, Vec<Frame>, Vec<u8>), TransportError> {
+            let sock = unsafe { socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM as i32) }
+                .map_err(|e| TransportError::Io(format!("socket(AF_BTH) falló: {e}")))?;
+
+            set_socket_timeout(sock, SO_RCVTIMEO, 1000);
+            set_socket_timeout(sock, SO_SNDTIMEO, 2000);
+
+            let addr = SOCKADDR_BTH {
+                addressFamily: AF_BTH as u16,
+                btAddr: mac_u64,
+                serviceClassId: GUID::zeroed(),
+                port: channel as u32,
+            };
+
+            let rc = unsafe {
+                connect(
+                    sock,
+                    (&addr as *const SOCKADDR_BTH).cast::<SOCKADDR>(),
+                    size_of::<SOCKADDR_BTH>() as i32,
+                )
+            };
+            if rc != 0 {
+                let err = unsafe { WSAGetLastError().0 };
+                let _ = unsafe { closesocket(sock) };
+                return Err(TransportError::Io(format!(
+                    "connect(canal {channel}) falló (WSA {err})"
+                )));
+            }
+
+            let auth_res = match auth_mode {
+                AuthMode::Command => run_command_auth(sock).map(|frames| (frames, Vec::new())),
+                AuthMode::Raw => run_raw_auth(sock).map(|bytes| (Vec::new(), bytes)),
+            };
+
+            match auth_res {
+                Ok((leftover_frames, leftover_bytes)) => {
+                    set_socket_timeout(sock, SO_RCVTIMEO, 250);
+                    Ok((sock, leftover_frames, leftover_bytes))
+                }
+                Err(e) => {
+                    let _ = unsafe { closesocket(sock) };
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    #[async_trait]
+    impl EarbudTransport for RfcommTransport {
+        fn transport_name(&self) -> &'static str {
+            "RFCOMM (Classic BT)"
+        }
+
+        async fn connect(&mut self) -> Result<String, TransportError> {
+            let devices = list_connected_classic_devices()?;
+            let target = devices
+                .into_iter()
+                .find(|d| self.profile.matches_name(&d.name))
+                .ok_or(TransportError::DeviceNotFound)?;
+
+            let device_name = target.name.clone();
+            let mac_u64 = target.mac_u64;
+            info!(
+                "Dispositivo Classic encontrado: {} ({})",
+                device_name, target.mac_str
+            );
+
+            let candidates = [
+                (RFCOMM_SERVICE_UUID, AuthMode::Command),
+                (XIAOAI_SPP_UUID, AuthMode::Raw),
+                (STANDARD_SPP_UUID, AuthMode::Raw),
+            ];
+
+            let (sock, used_channel, leftover_frames, leftover_bytes) =
+                tokio::task::spawn_blocking(move || {
+                    ensure_wsa_started()?;
+                    let mut last_err = TransportError::ServiceNotFound;
+
+                    for (uuid_str, auth_mode) in candidates {
+                        let mut channels = resolve_rfcomm_channels(mac_u64, uuid_str);
+                        if channels.is_empty() && uuid_str == RFCOMM_SERVICE_UUID {
+                            channels.push(RFCOMM_FALLBACK_CHANNEL);
+                        }
+                        info!("SDP {uuid_str} -> canales {:?}", channels);
+
+                        for ch in channels {
+                            match Self::open_and_auth(mac_u64, ch, auth_mode) {
+                                Ok((sock, lf, lb)) => return Ok((sock, ch, lf, lb)),
+                                Err(e) => {
+                                    warn!("Canal {ch} ({uuid_str}) falló: {e}");
+                                    last_err = e;
+                                }
+                            }
+                        }
+                    }
+
+                    Err(last_err)
+                })
+                .await
+                .map_err(|e| TransportError::Io(e.to_string()))??;
+
+            self.label = format!("RFCOMM ch {used_channel}");
+            *self.socket_handle.lock().unwrap() = Some(sock.0);
+            self.connected.store(true, Ordering::SeqCst);
+
+            let _ = self.tx.send(TransportEvent::Connected {
+                device_name: device_name.clone(),
+            });
+            for frame in leftover_frames {
+                let _ = self.tx.send(TransportEvent::FrameReceived(frame));
+            }
+
+            let tx_clone = self.tx.clone();
+            let connected_clone = self.connected.clone();
+            let sock_raw = sock.0;
+            std::thread::spawn(move || {
+                let s = SOCKET(sock_raw);
+                let mut decoder = StreamDecoder::new();
+                if !leftover_bytes.is_empty() {
+                    for frame in decoder.push(&leftover_bytes) {
+                        let _ = tx_clone.send(TransportEvent::FrameReceived(frame));
+                    }
+                }
+                let mut buf = [0u8; 512];
+                while connected_clone.load(Ordering::SeqCst) {
+                    let n = unsafe { recv(s, &mut buf, SEND_RECV_FLAGS(0)) };
+                    if n > 0 {
+                        for frame in decoder.push(&buf[..n as usize]) {
+                            let _ = tx_clone.send(TransportEvent::FrameReceived(frame));
+                        }
+                    } else if n < 0 {
+                        let err = unsafe { WSAGetLastError().0 };
+                        if err == WSAETIMEDOUT {
+                            continue;
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                if connected_clone.swap(false, Ordering::SeqCst) {
+                    let _ = tx_clone.send(TransportEvent::Disconnected {
+                        reason: "Conexión RFCOMM cerrada".into(),
+                    });
+                }
+            });
+
+            Ok(device_name)
+        }
+
+        async fn disconnect(&mut self) -> Result<(), TransportError> {
+            self.connected.store(false, Ordering::SeqCst);
+            if let Some(raw) = self.socket_handle.lock().unwrap().take() {
+                let s = SOCKET(raw);
+                if s != INVALID_SOCKET {
+                    let _ = unsafe { closesocket(s) };
+                }
+            }
+            let _ = self.tx.send(TransportEvent::Disconnected {
+                reason: "Desconexión manual".into(),
+            });
+            Ok(())
+        }
+
+        async fn send_frame(&self, frame: &Frame) -> Result<(), TransportError> {
+            if !self.connected.load(Ordering::SeqCst) {
+                return Err(TransportError::NotConnected);
+            }
+            let bytes = frame.encode()?;
+            let raw = self
+                .socket_handle
+                .lock()
+                .unwrap()
+                .ok_or(TransportError::NotConnected)?;
+            send_all(SOCKET(raw), &bytes)
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<TransportEvent> {
+            self.tx.subscribe()
+        }
+
+        fn is_connected(&self) -> bool {
+            self.connected.load(Ordering::SeqCst)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use imp::{list_connected_classic_devices, resolve_rfcomm_channels, RfcommTransport};
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_connected_classic_devices() -> Result<Vec<ClassicDevice>, crate::transport::TransportError>
+{
+    Ok(Vec::new())
 }

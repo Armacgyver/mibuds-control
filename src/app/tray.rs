@@ -79,7 +79,7 @@ pub mod platform {
     impl SystemTray {
         pub fn new(initial_mode: NoiseMode, connected: bool) -> anyhow::Result<Self> {
             let menu = Menu::new();
-            let item_rotate = MenuItem::new("Rotar modo (ANC → Transp. → Off)", true, None);
+            let item_rotate = MenuItem::new("Rotar modo (ANC > Transp. > Off)", true, None);
             let item_anc = MenuItem::new("Cancelación (ANC)", true, None);
             let item_transp = MenuItem::new("Transparencia", true, None);
             let item_off = MenuItem::new("Desactivado", true, None);

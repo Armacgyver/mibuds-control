@@ -152,9 +152,8 @@ impl MiBudsApp {
         let frame = EguiFrame::default()
             .fill(Color32::from_rgb(34, 39, 49))
             .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::symmetric(10.0, 8.0));
+            .inner_margin(Margin::symmetric(8.0, 8.0));
         frame.show(ui, |ui| {
-            ui.set_min_width(88.0);
             ui.vertical_centered(|ui| {
                 ui.label(
                     RichText::new(label)
@@ -183,8 +182,9 @@ impl MiBudsApp {
                     } else {
                         COLOR_ANC
                     };
+                    let bar_w = (ui.available_width() - 8.0).max(40.0);
                     let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(64.0, 4.0), egui::Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(bar_w, 4.0), egui::Sense::hover());
                     ui.painter()
                         .rect_filled(rect, Rounding::same(2.0), Color32::from_rgb(55, 65, 81));
                     let mut filled = rect;
@@ -211,7 +211,7 @@ impl MiBudsApp {
         let btn = egui::Button::new(RichText::new(label).size(13.0).strong().color(text_color))
             .fill(fill)
             .rounding(Rounding::same(12.0))
-            .min_size(Vec2::new(92.0, 42.0));
+            .min_size(Vec2::new(ui.available_width().max(64.0), 42.0));
         ui.add(btn).clicked()
     }
 }
@@ -232,31 +232,12 @@ impl eframe::App for MiBudsApp {
             .show(ctx, |ui| {
                 // ── Cabecera minimalista ────────────────────────────────────
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(&snapshot.device_name)
-                                .font(FontId::proportional(19.0))
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        ui.horizontal(|ui| {
-                            let dot_color = if snapshot.connected {
-                                COLOR_TRANSP
-                            } else {
-                                Color32::from_rgb(148, 163, 184)
-                            };
-                            let (dot, _) = ui.allocate_exact_size(
-                                Vec2::new(8.0, 8.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().circle_filled(dot.center(), 4.0, dot_color);
-                            ui.label(
-                                RichText::new(&snapshot.status_message)
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(156, 163, 175)),
-                            );
-                        });
-                    });
+                    ui.label(
+                        RichText::new(&snapshot.device_name)
+                            .font(FontId::proportional(19.0))
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -266,7 +247,7 @@ impl eframe::App for MiBudsApp {
                             self.show_settings = !self.show_settings;
                         }
                         if snapshot.connected {
-                            if ui.button("↻").on_hover_text("Actualizar").clicked() {
+                            if ui.button("Act.").on_hover_text("Actualizar").clicked() {
                                 self.send(AppCommand::RefreshInfo);
                             }
                         } else if ui.button("Conectar").clicked() {
@@ -275,15 +256,29 @@ impl eframe::App for MiBudsApp {
                     });
                 });
 
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    let dot_color = if snapshot.connected {
+                        COLOR_TRANSP
+                    } else {
+                        Color32::from_rgb(148, 163, 184)
+                    };
+                    let (dot, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.0, dot_color);
+                    ui.label(
+                        RichText::new(&snapshot.status_message)
+                            .size(12.0)
+                            .color(Color32::from_rgb(156, 163, 175)),
+                    );
+                });
+
                 ui.add_space(12.0);
 
                 // ── Batería (Izq · Der · Estuche) ───────────────────────────
-                ui.horizontal(|ui| {
-                    Self::render_battery_pill(ui, "Izq.", snapshot.battery.left);
-                    ui.add_space(6.0);
-                    Self::render_battery_pill(ui, "Der.", snapshot.battery.right);
-                    ui.add_space(6.0);
-                    Self::render_battery_pill(ui, "Estuche", snapshot.battery.case);
+                ui.columns(3, |cols| {
+                    Self::render_battery_pill(&mut cols[0], "Izq.", snapshot.battery.left);
+                    Self::render_battery_pill(&mut cols[1], "Der.", snapshot.battery.right);
+                    Self::render_battery_pill(&mut cols[2], "Estuche", snapshot.battery.case);
                 });
 
                 ui.add_space(14.0);
@@ -308,27 +303,25 @@ impl eframe::App for MiBudsApp {
 
                     ui.add_space(10.0);
 
-                    ui.horizontal(|ui| {
+                    ui.columns(3, |cols| {
                         if Self::mode_button(
-                            ui,
+                            &mut cols[0],
                             "ANC",
                             snapshot.noise_mode == NoiseMode::Anc,
                             COLOR_ANC,
                         ) {
                             self.send(AppCommand::SetNoiseMode(NoiseMode::Anc));
                         }
-                        ui.add_space(4.0);
                         if Self::mode_button(
-                            ui,
+                            &mut cols[1],
                             "Off",
                             snapshot.noise_mode == NoiseMode::Off,
                             COLOR_OFF,
                         ) {
                             self.send(AppCommand::SetNoiseMode(NoiseMode::Off));
                         }
-                        ui.add_space(4.0);
                         if Self::mode_button(
-                            ui,
+                            &mut cols[2],
                             "Transp.",
                             snapshot.noise_mode == NoiseMode::Transparency,
                             COLOR_TRANSP,
@@ -340,7 +333,7 @@ impl eframe::App for MiBudsApp {
                     ui.add_space(10.0);
 
                     let rotate_btn = egui::Button::new(
-                        RichText::new("↻  Rotar modo (ANC → Transparencia → Off)")
+                        RichText::new("Rotar modo (ANC > Transp. > Off)")
                             .size(12.5)
                             .strong()
                             .color(Color32::WHITE),

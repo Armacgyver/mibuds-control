@@ -1,26 +1,32 @@
-//! Utilidad de diagnóstico `--probe` para verificar UUIDs BLE, características
-//! Xiaomi MMA (`0xAF00` / `0xAF07` / `0xAF08`) y respuestas en vivo.
+//! Utilidad de diagnóstico `--probe` para verificar dispositivos Bluetooth Classic
+//! conectados, canales SDP/RFCOMM (`0xFD2D`, XiaoAI, SPP) y respuestas en vivo.
 
-use crate::protocol::commands::{build_get_device_info, build_set_noise_mode, NoiseMode};
+use crate::protocol::commands::{
+    build_get_device_info, build_get_noise_state, build_set_noise_mode, NoiseMode,
+};
 
 pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
-    println!("=== MiBuds Control · Modo Diagnóstico (--probe) ===");
+    println!("=== MiBuds Control v0.2.0 · Modo Diagnóstico (--probe) ===");
     println!("Perfil objetivo : Redmi Buds 6 Pro");
     println!(
         "Trama GET_INFO  : {}",
         build_get_device_info(0x00).to_hex()
     );
     println!(
+        "Trama GET_NOISE : {}",
+        build_get_noise_state(0x01).to_hex()
+    );
+    println!(
         "Trama SET_ANC   : {}",
-        build_set_noise_mode(0x01, NoiseMode::Anc).to_hex()
+        build_set_noise_mode(0x02, NoiseMode::Anc).to_hex()
     );
     println!(
         "Trama SET_TRANSP: {}",
-        build_set_noise_mode(0x02, NoiseMode::Transparency).to_hex()
+        build_set_noise_mode(0x03, NoiseMode::Transparency).to_hex()
     );
     println!(
         "Trama SET_OFF   : {}",
-        build_set_noise_mode(0x03, NoiseMode::Off).to_hex()
+        build_set_noise_mode(0x04, NoiseMode::Off).to_hex()
     );
 
     if demo {
@@ -42,54 +48,86 @@ pub async fn run_probe(demo: bool) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    #[cfg(any(target_os = "windows", feature = "ble"))]
+    #[cfg(target_os = "windows")]
     {
-        use std::str::FromStr;
         use std::time::Duration;
-        use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter};
-        use btleplug::platform::Manager;
-        use uuid::Uuid;
+        use crate::protocol::commands::{opcode, parse_noise_config, parse_tlv_info};
         use crate::protocol::profile::{
-            BLE_NOTIFY_CHAR_UUID, BLE_SERVICE_UUID, BLE_WRITE_CHAR_UUID, DeviceProfile,
+            DeviceProfile, RFCOMM_SERVICE_UUID, STANDARD_SPP_UUID, XIAOAI_SPP_UUID,
         };
-
-        let manager = Manager::new().await?;
-        let adapters = manager.adapters().await?;
-        let Some(adapter) = adapters.into_iter().next() else {
-            anyhow::bail!("No se encontró ningún adaptador Bluetooth activo.");
+        use crate::transport::rfcomm::{
+            list_connected_classic_devices, resolve_rfcomm_channels, RfcommTransport,
         };
+        use crate::transport::{EarbudTransport, TransportEvent};
 
-        println!("\nEscaneando dispositivos BLE durante 5 segundos...");
-        adapter.start_scan(ScanFilter::default()).await?;
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let _ = adapter.stop_scan().await;
-
-        let service_uuid = Uuid::from_str(BLE_SERVICE_UUID)?;
-        let write_uuid = Uuid::from_str(BLE_WRITE_CHAR_UUID)?;
-        let notify_uuid = Uuid::from_str(BLE_NOTIFY_CHAR_UUID)?;
         let profile = DeviceProfile::redmi_buds_6_pro();
-
-        for p in adapter.peripherals().await? {
-            let props = p.properties().await?.unwrap_or_default();
-            let name = props.local_name.unwrap_or_else(|| "(sin nombre)".into());
-            let has_af00 = props.services.contains(&service_uuid);
-            if has_af00 || profile.matches_name(&name) {
-                println!("\n-> Candidato encontrado: {name} [0xAF00={has_af00}]");
-                if p.connect().await.is_ok() && p.discover_services().await.is_ok() {
-                    let chars = p.characteristics();
-                    let has_write = chars.iter().any(|c| c.uuid == write_uuid);
-                    let has_notify = chars.iter().any(|c| c.uuid == notify_uuid);
-                    println!("   Características: AF07(write)={has_write}, AF08(notify)={has_notify}");
-                    let _ = p.disconnect().await;
+        println!("\n[1] Dispositivos Bluetooth Classic conectados en Windows:");
+        let devices = list_connected_classic_devices()?;
+        if devices.is_empty() {
+            println!("    (ninguno reportado como conectado)");
+        } else {
+            for dev in &devices {
+                let matched = profile.matches_name(&dev.name);
+                println!(
+                    "    - {} ({}) [coincide={}]",
+                    dev.name, dev.mac_str, matched
+                );
+                if matched {
+                    println!(
+                        "      SDP MIUI   (0xFD2D)     : {:?}",
+                        resolve_rfcomm_channels(dev.mac_u64, RFCOMM_SERVICE_UUID)
+                    );
+                    println!(
+                        "      SDP XiaoAI (0x1101-8584): {:?}",
+                        resolve_rfcomm_channels(dev.mac_u64, XIAOAI_SPP_UUID)
+                    );
+                    println!(
+                        "      SDP SPP    (0x1101)     : {:?}",
+                        resolve_rfcomm_channels(dev.mac_u64, STANDARD_SPP_UUID)
+                    );
                 }
+            }
+        }
+
+        println!("\n[2] Probando conexión RFCOMM + autenticación SAFER+...");
+        let mut transport = RfcommTransport::new(profile);
+        let mut rx = transport.subscribe();
+        match transport.connect().await {
+            Ok(name) => {
+                println!("    Conectado y autenticado con: {name}");
+                let _ = transport.send_frame(&build_get_device_info(0x10)).await;
+                let _ = transport.send_frame(&build_get_noise_state(0x11)).await;
+
+                let sleep = tokio::time::sleep(Duration::from_secs(2));
+                tokio::pin!(sleep);
+                loop {
+                    tokio::select! {
+                        _ = &mut sleep => break,
+                        ev = rx.recv() => {
+                            if let Ok(TransportEvent::FrameReceived(f)) = ev {
+                                print!("    RX op=0x{:02X} {}", f.opcode, f.to_hex());
+                                if f.opcode == opcode::GET_DEVICE_INFO || f.opcode == opcode::REPORT_STATUS {
+                                    print!(" -> {:?}", parse_tlv_info(&f.payload));
+                                } else if f.opcode == opcode::GET_CONFIG || f.opcode == opcode::NOTIFY_CONFIG {
+                                    print!(" -> {:?}", parse_noise_config(&f.payload));
+                                }
+                                println!();
+                            }
+                        }
+                    }
+                }
+                let _ = transport.disconnect().await;
+            }
+            Err(e) => {
+                println!("    No se pudo conectar por RFCOMM: {e}");
             }
         }
     }
 
-    #[cfg(not(any(target_os = "windows", feature = "ble")))]
+    #[cfg(not(target_os = "windows"))]
     {
         println!(
-            "\nNota: En este entorno Linux el escaneo BLE está deshabilitado por defecto."
+            "\nNota: En este entorno Linux el escaneo RFCOMM de Windows está deshabilitado."
         );
         println!("Usa `--probe --demo` para validar las tramas o ejecuta en Windows 10/11.");
     }

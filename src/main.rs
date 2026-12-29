@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::sync::{Arc, Mutex};
 
 use clap::Parser;
@@ -20,7 +22,7 @@ struct Cli {
     #[arg(long)]
     demo: bool,
 
-    /// Ejecuta diagnóstico BLE / tramas hexadecimales y sale.
+    /// Ejecuta diagnóstico Bluetooth / tramas hexadecimales y sale.
     #[arg(long)]
     probe: bool,
 
@@ -33,22 +35,35 @@ fn build_transport(demo: bool) -> Box<dyn EarbudTransport> {
     if demo {
         return Box::new(MockTransport::new());
     }
-    #[cfg(any(target_os = "windows", feature = "ble"))]
+    #[cfg(target_os = "windows")]
+    {
+        use mibuds_control::protocol::profile::DeviceProfile;
+        use mibuds_control::transport::rfcomm::RfcommTransport;
+        Box::new(RfcommTransport::new(DeviceProfile::redmi_buds_6_pro()))
+    }
+    #[cfg(all(not(target_os = "windows"), feature = "ble"))]
     {
         use mibuds_control::protocol::profile::DeviceProfile;
         use mibuds_control::transport::ble::BleTransport;
         Box::new(BleTransport::new(DeviceProfile::redmi_buds_6_pro()))
     }
-    #[cfg(not(any(target_os = "windows", feature = "ble")))]
+    #[cfg(all(not(target_os = "windows"), not(feature = "ble")))]
     {
         tracing::warn!(
-            "BLE no habilitado en este entorno Linux; iniciando en modo simulación (--demo)."
+            "Transporte Bluetooth no habilitado en este entorno Linux; iniciando en modo simulación (--demo)."
         );
         Box::new(MockTransport::new())
     }
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let _ = windows::Win32::System::Console::AttachConsole(
+            windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+        );
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
         .init();
@@ -100,7 +115,7 @@ fn main() -> anyhow::Result<()> {
         let viewport = eframe::egui::ViewportBuilder::default()
             .with_title("MiBuds Control · Redmi Buds 6 Pro")
             .with_inner_size(Vec2::new(360.0, 560.0))
-            .with_min_inner_size(Vec2::new(330.0, 480.0))
+            .with_min_inner_size(Vec2::new(340.0, 500.0))
             .with_visible(!cli.minimized && !config.start_minimized);
 
         let options = eframe::NativeOptions {

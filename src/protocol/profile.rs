@@ -14,6 +14,9 @@ pub const RFCOMM_FALLBACK_CHANNEL: u8 = 28;
 /// UUID alternativo SPP XiaoAi (base no estándar).
 pub const XIAOAI_SPP_UUID: &str = "00001101-0000-1000-8000-008584d01810";
 
+/// UUID estándar Bluetooth Serial Port Profile (SPP).
+pub const STANDARD_SPP_UUID: &str = "00001101-0000-1000-8000-00805f9b34fb";
+
 #[derive(Debug, Clone)]
 pub struct DeviceProfile {
     pub model_name: &'static str,

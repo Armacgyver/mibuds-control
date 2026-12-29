@@ -8,10 +8,10 @@ use std::sync::{
 use tracing::{info, warn};
 
 use crate::protocol::commands::{
-    build_get_device_info, build_set_anc_level, build_set_dual_connection, build_set_eq_preset,
-    build_set_low_latency, build_set_noise_mode, build_set_transparency_level,
-    build_set_wear_detection, opcode, parse_tlv_info, AncLevel, BatteryStatus, EqPreset,
-    NoiseMode, TransparencyLevel,
+    build_get_device_info, build_get_noise_state, build_set_anc_level, build_set_dual_connection,
+    build_set_eq_preset, build_set_low_latency, build_set_noise_mode, build_set_transparency_level,
+    build_set_wear_detection, opcode, parse_noise_config, parse_tlv_info, AncLevel, BatteryStatus,
+    EqPreset, NoiseMode, TransparencyLevel,
 };
 use crate::protocol::frame::Frame;
 use crate::transport::{EarbudTransport, TransportEvent};
@@ -114,7 +114,7 @@ impl Controller {
 
     fn apply_frame_locked(&self, st: &mut AppState, frame: &Frame) {
         match frame.opcode {
-            opcode::GET_DEVICE_INFO | opcode::REPORT_STATUS | opcode::NOTIFY_CONFIG => {
+            opcode::GET_DEVICE_INFO | opcode::REPORT_STATUS => {
                 let info = parse_tlv_info(&frame.payload);
                 if let Some(battery) = info.battery {
                     st.battery = battery;
@@ -127,11 +127,31 @@ impl Controller {
                     st.firmware = Some(fw);
                 }
             }
+            opcode::GET_CONFIG | opcode::NOTIFY_CONFIG => {
+                if let Some((mode, level)) = parse_noise_config(&frame.payload) {
+                    st.noise_mode = mode;
+                    match mode {
+                        NoiseMode::Anc => {
+                            if let Some(lvl) = AncLevel::from_byte(level) {
+                                st.anc_level = lvl;
+                            }
+                        }
+                        NoiseMode::Transparency => {
+                            if let Some(lvl) = TransparencyLevel::from_byte(level) {
+                                st.transparency_level = lvl;
+                            }
+                        }
+                        NoiseMode::Off => {}
+                    }
+                    st.status_message = format!("Modo: {}", mode.label_es());
+                }
+            }
             _ => {}
         }
     }
 
     pub async fn execute(&self, transport: &mut dyn EarbudTransport, cmd: AppCommand) {
+        let mut extra_frame: Option<Frame> = None;
         let frame_opt: Option<Frame> = match cmd {
             AppCommand::Connect => {
                 let label = transport.transport_name().to_string();
@@ -143,6 +163,7 @@ impl Controller {
                         st.transport_label = label;
                         st.status_message = "Conectado".to_string();
                         drop(st);
+                        extra_frame = Some(build_get_noise_state(self.next_seq()));
                         Some(build_get_device_info(self.next_seq()))
                     }
                     Err(e) => {
@@ -161,7 +182,10 @@ impl Controller {
                 st.status_message = "Desconectado".to_string();
                 None
             }
-            AppCommand::RefreshInfo => Some(build_get_device_info(self.next_seq())),
+            AppCommand::RefreshInfo => {
+                extra_frame = Some(build_get_noise_state(self.next_seq()));
+                Some(build_get_device_info(self.next_seq()))
+            }
             AppCommand::RotateNoiseMode => {
                 let next = {
                     let mut st = self.state.lock().unwrap();
@@ -243,7 +267,7 @@ impl Controller {
             }
         };
 
-        if let Some(frame) = frame_opt {
+        for frame in [frame_opt, extra_frame].into_iter().flatten() {
             {
                 let mut st = self.state.lock().unwrap();
                 st.last_tx_hex = Some(frame.to_hex());

@@ -96,20 +96,20 @@ impl NoiseMode {
 /// Intensidad de cancelación activa de ruido (Redmi Buds 6 Pro).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AncLevel {
-    Adaptive = 0x00,
-    Light = 0x01,
     #[default]
-    Balanced = 0x02,
-    Deep = 0x03,
+    Balanced = 0x00,
+    Light = 0x01,
+    Deep = 0x02,
+    Adaptive = 0x03,
 }
 
 impl AncLevel {
     pub fn from_byte(b: u8) -> Option<Self> {
         match b {
-            0x00 => Some(Self::Adaptive),
+            0x00 => Some(Self::Balanced),
             0x01 => Some(Self::Light),
-            0x02 => Some(Self::Balanced),
-            0x03 => Some(Self::Deep),
+            0x02 => Some(Self::Deep),
+            0x03 => Some(Self::Adaptive),
             _ => None,
         }
     }
@@ -213,7 +213,7 @@ impl BatteryReading {
 
     pub fn display(&self) -> String {
         match (self.percent, self.charging) {
-            (Some(p), true) => format!("{p}%⚡"),
+            (Some(p), true) => format!("{p}%+"),
             (Some(p), false) => format!("{p}%"),
             (None, _) => "--".to_string(),
         }
@@ -254,12 +254,17 @@ pub fn build_set_noise_mode(seq: u8, mode: NoiseMode) -> Frame {
     Frame::request(opcode::SET_DEVICE_INFO, seq, vec![0x02, attr::ANC_MODE, mode.to_byte()])
 }
 
+/// Lee el estado actual de control de ruido (`GET_CONFIG` 0xF3, config `0x000B`).
+pub fn build_get_noise_state(seq: u8) -> Frame {
+    Frame::request(opcode::GET_CONFIG, seq, vec![0x00, 0x0B])
+}
+
 /// Construye comando `SET_CONFIG` (0xF2) para intensidad de ANC o transparencia.
 pub fn build_set_anc_level(seq: u8, level: AncLevel) -> Frame {
     Frame::request(
         opcode::SET_CONFIG,
         seq,
-        vec![0x02, ConfigCode::EffectIntensity as u8, level as u8],
+        vec![0x04, 0x00, ConfigCode::EffectIntensity as u8, NoiseMode::Anc.to_byte(), level as u8],
     )
 }
 
@@ -267,7 +272,13 @@ pub fn build_set_transparency_level(seq: u8, level: TransparencyLevel) -> Frame 
     Frame::request(
         opcode::SET_CONFIG,
         seq,
-        vec![0x02, ConfigCode::EffectIntensity as u8, level as u8],
+        vec![
+            0x04,
+            0x00,
+            ConfigCode::EffectIntensity as u8,
+            NoiseMode::Transparency.to_byte(),
+            level as u8,
+        ],
     )
 }
 
@@ -302,7 +313,48 @@ pub fn build_set_dual_connection(seq: u8, enabled: bool) -> Frame {
 }
 
 pub fn build_get_config(seq: u8, code: ConfigCode) -> Frame {
-    Frame::request(opcode::GET_CONFIG, seq, vec![0x01, code as u8])
+    Frame::request(opcode::GET_CONFIG, seq, vec![0x00, code as u8])
+}
+
+/// Parsea registros `[len: u8][config_id: u16 BE][val: len-2 bytes]` de `0xF3`/`0xF4`.
+pub fn parse_config_records(data: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    let mut records = Vec::new();
+    let mut pos = 0;
+
+    while pos + 3 <= data.len() {
+        let len = data[pos] as usize;
+        if len < 2 {
+            break;
+        }
+        let config_id = u16::from_be_bytes([data[pos + 1], data[pos + 2]]);
+        let end = if len == 255 {
+            if config_id != 0x0034 || pos + 5 > data.len() {
+                break;
+            }
+            let ext_len = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;
+            pos + 5 + ext_len
+        } else {
+            pos + 1 + len
+        };
+        if end > data.len() {
+            break;
+        }
+        records.push((config_id, data[pos + 3..end].to_vec()));
+        pos = end;
+    }
+
+    records
+}
+
+/// Extrae `(NoiseMode, level)` desde un registro de configuración `0x000B` (11).
+pub fn parse_noise_config(data: &[u8]) -> Option<(NoiseMode, u8)> {
+    for (config_id, val) in parse_config_records(data) {
+        if config_id == 0x000B && val.len() >= 2 {
+            let mode = NoiseMode::from_byte(val[0])?;
+            return Some((mode, val[1]));
+        }
+    }
+    None
 }
 
 /// Parsea campos TLV `(len, attr_type, value...)` presentes en respuestas `0x02` y reportes `0x0E`.
@@ -354,10 +406,11 @@ mod tests {
 
     #[test]
     fn battery_decoding_with_charging_and_unknown() {
-        // Fixture real documentado: C5 C9 1E => Izq 69%⚡, Der 73%⚡, Estuche 30%
+        // Fixture real documentado: C5 C9 1E => Izq 69%+, Der 73%+, Estuche 30%
         let b = BatteryStatus::from_bytes(0xC5, 0xC9, 0x1E);
         assert_eq!(b.left.percent, Some(69));
         assert!(b.left.charging);
+        assert_eq!(b.left.display(), "69%+");
         assert_eq!(b.right.percent, Some(73));
         assert!(b.right.charging);
         assert_eq!(b.case.percent, Some(30));
@@ -377,6 +430,29 @@ mod tests {
         assert_eq!(b.left.percent, Some(5));
         assert_eq!(b.right.percent, Some(6));
         assert_eq!(b.case.percent, None);
+    }
+
+    #[test]
+    fn parse_real_noise_notify_fixture() {
+        let raw = hex::decode("fedcbac7f400067104000b0000ef").unwrap();
+        let frame = Frame::decode(&raw).unwrap();
+        assert_eq!(parse_noise_config(&frame.payload), Some((NoiseMode::Off, 0)));
+    }
+
+    #[test]
+    fn build_noise_config_frames_match_spec() {
+        assert_eq!(
+            build_get_noise_state(0x05).to_hex(),
+            "FEDCBAC4F3000305000BEF"
+        );
+        assert_eq!(
+            build_set_anc_level(0x06, AncLevel::Deep).to_hex(),
+            "FEDCBAC4F200060604000B0102EF"
+        );
+        assert_eq!(
+            build_set_transparency_level(0x07, TransparencyLevel::EnhancedVoices).to_hex(),
+            "FEDCBAC4F200060704000B0201EF"
+        );
     }
 
     #[test]
